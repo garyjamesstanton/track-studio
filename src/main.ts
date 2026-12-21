@@ -16,10 +16,34 @@ import {
   type ExportFormat,
   type LivePitchSource,
 } from './settings';
+import {
+  createFolder,
+  createProjectFromFile,
+  deleteFolder,
+  deleteProject,
+  formatBytes,
+  getLibraryStorageStats,
+  listFolders,
+  listProjects,
+  loadProjectAudio,
+  renameFolder,
+  saveProjectStems,
+  updateProjectMeta,
+  type FolderRecord,
+  type ProjectRecord,
+} from './storage';
 
 const engine = new TrackAudioEngine();
 let settings: AppSettings = loadSettings();
 
+// Library state
+let allFolders: FolderRecord[] = [];
+let allProjects: ProjectRecord[] = [];
+let currentFolderId: string | null = null;
+let searchQuery = '';
+
+// Active Studio project state
+let activeProject: ProjectRecord | null = null;
 let currentFile: File | null = null;
 let detectedKey: KeyDetectionResult | null = null;
 let waveformPeaks: Float32Array | null = null;
@@ -27,6 +51,7 @@ let semitones = 0;
 let cents = 0;
 let isSeparating = false;
 let isExporting = false;
+let metaSaveTimer: number | null = null;
 let lastSnapshot: PlaybackSnapshot = {
   currentTime: 0,
   duration: 0,
@@ -39,14 +64,35 @@ let lastSnapshot: PlaybackSnapshot = {
 // DOM references
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
-const dropZone = $<HTMLElement>('dropZone');
-const fileInput = $<HTMLInputElement>('fileInput');
-const chooseFileBtn = $<HTMLButtonElement>('chooseFileBtn');
-const changeTrackBtn = $<HTMLButtonElement>('changeTrackBtn');
+// Top bar & views
+const backToLibraryBtn = $<HTMLButtonElement>('backToLibraryBtn');
+const brandHeader = $<HTMLElement>('brandHeader');
+const homeView = $<HTMLElement>('homeView');
+const studioView = $<HTMLElement>('studioView');
 
-const trackBanner = $<HTMLElement>('trackBanner');
+// Library DOM
+const fileInput = $<HTMLInputElement>('fileInput');
+const dropZone = $<HTMLElement>('dropZone');
+const chooseFileBtn = $<HTMLButtonElement>('chooseFileBtn');
+const newProjectBtn = $<HTMLButtonElement>('newProjectBtn');
+const newFolderBtn = $<HTMLButtonElement>('newFolderBtn');
+const folderBreadcrumbs = $<HTMLElement>('folderBreadcrumbs');
+const librarySearchWrap = $<HTMLElement>('librarySearchWrap');
+const librarySearchInput = $<HTMLInputElement>('librarySearchInput');
+const libraryLoading = $<HTMLElement>('libraryLoading');
+const foldersSection = $<HTMLElement>('foldersSection');
+const foldersList = $<HTMLElement>('foldersList');
+const projectsSection = $<HTMLElement>('projectsSection');
+const projectsList = $<HTMLElement>('projectsList');
+const libraryEmptySearch = $<HTMLElement>('libraryEmptySearch');
+
+// Studio DOM
+const changeTrackBtn = $<HTMLButtonElement>('changeTrackBtn');
 const trackNameEl = $<HTMLElement>('trackName');
+const renameCurrentProjectBtn = $<HTMLButtonElement>('renameCurrentProjectBtn');
 const trackSubEl = $<HTMLElement>('trackSub');
+const currentProjectFolderBtn = $<HTMLButtonElement>('currentProjectFolderBtn');
+const saveStateBadge = $<HTMLElement>('saveStateBadge');
 const memoryWarning = $<HTMLElement>('memoryWarning');
 
 const aiBadge = $<HTMLElement>('aiBadge');
@@ -59,7 +105,6 @@ const aiProgressMeta = $<HTMLElement>('aiProgressMeta');
 const aiProgressTrack = $<HTMLElement>('aiProgressTrack');
 const aiProgressBar = $<HTMLElement>('aiProgressBar');
 
-const playerCard = $<HTMLElement>('playerCard');
 const waveformCanvas = $<HTMLCanvasElement>('waveformCanvas');
 const currentTimeLabel = $<HTMLElement>('currentTimeLabel');
 const durationLabel = $<HTMLElement>('durationLabel');
@@ -73,7 +118,6 @@ const setLoopBBtn = $<HTMLButtonElement>('setLoopBBtn');
 const clearLoopBtn = $<HTMLButtonElement>('clearLoopBtn');
 const loopStatus = $<HTMLElement>('loopStatus');
 
-const vocalCard = $<HTMLElement>('vocalCard');
 const vocalPercentLabel = $<HTMLElement>('vocalPercentLabel');
 const vocalNotReadyHint = $<HTMLElement>('vocalNotReadyHint');
 const vocalSlider = $<HTMLInputElement>('vocalSlider');
@@ -81,7 +125,6 @@ const presetNoVocals = $<HTMLButtonElement>('presetNoVocals');
 const presetGuide = $<HTMLButtonElement>('presetGuide');
 const presetOriginal = $<HTMLButtonElement>('presetOriginal');
 
-const pitchCard = $<HTMLElement>('pitchCard');
 const resetPitchBtn = $<HTMLButtonElement>('resetPitchBtn');
 const keyDisplayRow = $<HTMLElement>('keyDisplayRow');
 const originalKeyValue = $<HTMLElement>('originalKeyValue');
@@ -103,7 +146,6 @@ const liveHzValue = $<HTMLElement>('liveHzValue');
 const liveCentsLabel = $<HTMLElement>('liveCentsLabel');
 const tunerNeedle = $<HTMLElement>('tunerNeedle');
 
-const exportCard = $<HTMLElement>('exportCard');
 const saveTrackBtn = $<HTMLButtonElement>('saveTrackBtn');
 const exportFormatBadge = $<HTMLElement>('exportFormatBadge');
 const exportProgressText = $<HTMLElement>('exportProgressText');
@@ -124,10 +166,40 @@ const settingFormantComp = $<HTMLInputElement>('settingFormantComp');
 const settingExportFormat = $<HTMLSelectElement>('settingExportFormat');
 
 const hardwareStatus = $<HTMLElement>('hardwareStatus');
+const libraryStorageStatus = $<HTMLElement>('libraryStorageStatus');
 const cacheStatus = $<HTMLElement>('cacheStatus');
 const clearCacheBtn = $<HTMLButtonElement>('clearCacheBtn');
 const resetSettingsBtn = $<HTMLButtonElement>('resetSettingsBtn');
+
+// Name modal
+const nameModalOverlay = $<HTMLElement>('nameModalOverlay');
+const nameModalTitle = $<HTMLElement>('nameModalTitle');
+const nameModalLabel = $<HTMLElement>('nameModalLabel');
+const nameModalInput = $<HTMLInputElement>('nameModalInput');
+const nameModalForm = $<HTMLFormElement>('nameModalForm');
+const nameModalCloseBtn = $<HTMLButtonElement>('nameModalCloseBtn');
+const nameModalCancelBtn = $<HTMLButtonElement>('nameModalCancelBtn');
+const nameModalSaveBtn = $<HTMLButtonElement>('nameModalSaveBtn');
+
+// Move modal
+const moveModalOverlay = $<HTMLElement>('moveModalOverlay');
+const moveModalSub = $<HTMLElement>('moveModalSub');
+const moveFolderList = $<HTMLElement>('moveFolderList');
+const moveNewFolderBtn = $<HTMLButtonElement>('moveNewFolderBtn');
+const moveModalCloseBtn = $<HTMLButtonElement>('moveModalCloseBtn');
+const moveModalCancelBtn = $<HTMLButtonElement>('moveModalCancelBtn');
+
+// Confirm modal
+const confirmModalOverlay = $<HTMLElement>('confirmModalOverlay');
+const confirmModalTitle = $<HTMLElement>('confirmModalTitle');
+const confirmModalBody = $<HTMLElement>('confirmModalBody');
+const confirmModalCloseBtn = $<HTMLButtonElement>('confirmModalCloseBtn');
+const confirmModalCancelBtn = $<HTMLButtonElement>('confirmModalCancelBtn');
+const confirmModalOkBtn = $<HTMLButtonElement>('confirmModalOkBtn');
+
 const toastEl = $<HTMLElement>('toast');
+
+// ---------------- Utilities ----------------
 
 let toastTimer: number | null = null;
 function showToast(msg: string): void {
@@ -136,7 +208,7 @@ function showToast(msg: string): void {
   if (toastTimer !== null) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
     toastEl.classList.add('hidden');
-  }, 3200);
+  }, 3400);
 }
 
 function formatTime(sec: number): string {
@@ -145,6 +217,636 @@ function formatTime(sec: number): string {
   const s = Math.floor(sec % 60);
   return `${m}:${s.toString().padStart(2, '0')}`;
 }
+
+function formatModelLabel(modelId: AiModelId | null): string {
+  if (!modelId) return 'AI';
+  return modelId === 'UVR_MDXNET_KARA_2' ? 'Karaoke (backing kept)' : modelId;
+}
+
+function isAnyModalOpen(): boolean {
+  return (
+    !settingsOverlay.classList.contains('hidden') ||
+    !nameModalOverlay.classList.contains('hidden') ||
+    !moveModalOverlay.classList.contains('hidden') ||
+    !confirmModalOverlay.classList.contains('hidden')
+  );
+}
+
+function setSaveState(text: string, isSaving = false): void {
+  saveStateBadge.textContent = text;
+  saveStateBadge.classList.toggle('saving', isSaving);
+}
+
+function getFolderName(folderId: string | null): string {
+  if (!folderId) return 'My Projects';
+  const found = allFolders.find((f) => f.id === folderId);
+  return found ? found.name : 'My Projects';
+}
+
+function updateCurrentProjectFolderPill(): void {
+  const name = getFolderName(activeProject?.folderId ?? null);
+  currentProjectFolderBtn.textContent = `📁 ${name}`;
+}
+
+// ---------------- In-App Modals ----------------
+
+let nameModalHandler: ((value: string) => Promise<void> | void) | null = null;
+
+function openNameModal(opts: {
+  title: string;
+  label: string;
+  initialValue?: string;
+  placeholder?: string;
+  submitLabel?: string;
+  onSubmit: (value: string) => Promise<void> | void;
+}): void {
+  nameModalTitle.textContent = opts.title;
+  nameModalLabel.textContent = opts.label;
+  nameModalInput.value = opts.initialValue ?? '';
+  nameModalInput.placeholder = opts.placeholder ?? '';
+  nameModalSaveBtn.textContent = opts.submitLabel ?? 'Save';
+  nameModalHandler = opts.onSubmit;
+  nameModalOverlay.classList.remove('hidden');
+  window.setTimeout(() => {
+    nameModalInput.focus();
+    nameModalInput.select();
+  }, 20);
+}
+
+function closeNameModal(): void {
+  nameModalOverlay.classList.add('hidden');
+  nameModalHandler = null;
+}
+
+nameModalForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const val = nameModalInput.value.trim();
+  if (!val) {
+    showToast('Please enter a name.');
+    return;
+  }
+  const handler = nameModalHandler;
+  closeNameModal();
+  if (handler) {
+    try {
+      await handler(val);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Action failed');
+    }
+  }
+});
+nameModalCloseBtn.addEventListener('click', closeNameModal);
+nameModalCancelBtn.addEventListener('click', closeNameModal);
+nameModalOverlay.addEventListener('click', (e) => {
+  if (e.target === nameModalOverlay) closeNameModal();
+});
+
+let confirmHandler: (() => Promise<void> | void) | null = null;
+
+function openConfirmModal(opts: {
+  title: string;
+  body: string;
+  confirmLabel?: string;
+  onConfirm: () => Promise<void> | void;
+}): void {
+  confirmModalTitle.textContent = opts.title;
+  confirmModalBody.textContent = opts.body;
+  confirmModalOkBtn.textContent = opts.confirmLabel ?? 'Delete';
+  confirmHandler = opts.onConfirm;
+  confirmModalOverlay.classList.remove('hidden');
+}
+
+function closeConfirmModal(): void {
+  confirmModalOverlay.classList.add('hidden');
+  confirmHandler = null;
+}
+
+confirmModalOkBtn.addEventListener('click', async () => {
+  const handler = confirmHandler;
+  closeConfirmModal();
+  if (handler) {
+    try {
+      await handler();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Action failed');
+    }
+  }
+});
+confirmModalCloseBtn.addEventListener('click', closeConfirmModal);
+confirmModalCancelBtn.addEventListener('click', closeConfirmModal);
+confirmModalOverlay.addEventListener('click', (e) => {
+  if (e.target === confirmModalOverlay) closeConfirmModal();
+});
+
+let moveTargetProject: ProjectRecord | null = null;
+
+function buildFolderTreeList(): Array<{ folder: FolderRecord; depth: number }> {
+  const byParent = new Map<string | null, FolderRecord[]>();
+  for (const f of allFolders) {
+    const arr = byParent.get(f.parentId) ?? [];
+    arr.push(f);
+    byParent.set(f.parentId, arr);
+  }
+  const out: Array<{ folder: FolderRecord; depth: number }> = [];
+  const visit = (parentId: string | null, depth: number) => {
+    const children = (byParent.get(parentId) ?? []).sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+    );
+    for (const child of children) {
+      out.push({ folder: child, depth });
+      visit(child.id, depth + 1);
+    }
+  };
+  visit(null, 0);
+  return out;
+}
+
+function renderMoveFolderOptions(): void {
+  if (!moveTargetProject) return;
+  moveFolderList.innerHTML = '';
+
+  const addOption = (label: string, folderId: string | null, depth = 0) => {
+    const isCurrent = moveTargetProject!.folderId === folderId;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `move-folder-option${isCurrent ? ' current' : ''}`;
+    btn.style.paddingLeft = `${14 + depth * 18}px`;
+
+    const left = document.createElement('span');
+    left.textContent = `📁 ${label}`;
+    btn.appendChild(left);
+
+    if (isCurrent) {
+      const tag = document.createElement('span');
+      tag.className = 'badge badge-working';
+      tag.textContent = 'Current';
+      btn.appendChild(tag);
+    }
+
+    btn.addEventListener('click', async () => {
+      const target = moveTargetProject;
+      if (!target) return;
+      closeMoveModal();
+      const updated = await updateProjectMeta(target.id, { folderId });
+      if (updated) {
+        if (activeProject?.id === updated.id) {
+          activeProject = updated;
+          updateCurrentProjectFolderPill();
+        }
+        await refreshLibrary();
+        showToast(`Moved "${updated.name}" to ${getFolderName(folderId)}`);
+      }
+    });
+
+    moveFolderList.appendChild(btn);
+  };
+
+  addOption('My Projects (Top Level)', null, 0);
+  for (const { folder, depth } of buildFolderTreeList()) {
+    addOption(folder.name, folder.id, depth + 1);
+  }
+}
+
+function openMoveModal(project: ProjectRecord): void {
+  moveTargetProject = project;
+  moveModalSub.textContent = `Choose where to store "${project.name}":`;
+  renderMoveFolderOptions();
+  moveModalOverlay.classList.remove('hidden');
+}
+
+function closeMoveModal(): void {
+  moveModalOverlay.classList.add('hidden');
+  moveTargetProject = null;
+}
+
+moveNewFolderBtn.addEventListener('click', () => {
+  const projectToMove = moveTargetProject;
+  openNameModal({
+    title: 'New Folder',
+    label: 'Folder name',
+    placeholder: 'e.g. Sunday Setlist',
+    submitLabel: 'Create',
+    onSubmit: async (name) => {
+      const created = await createFolder(name, currentFolderId);
+      await refreshLibrary();
+      if (projectToMove) {
+        const updated = await updateProjectMeta(projectToMove.id, { folderId: created.id });
+        if (updated && activeProject?.id === updated.id) {
+          activeProject = updated;
+          updateCurrentProjectFolderPill();
+        }
+        await refreshLibrary();
+        closeMoveModal();
+        showToast(`Created "${created.name}" & moved "${projectToMove.name}"`);
+      } else {
+        showToast(`Created folder "${created.name}"`);
+      }
+    },
+  });
+});
+
+moveModalCloseBtn.addEventListener('click', closeMoveModal);
+moveModalCancelBtn.addEventListener('click', closeMoveModal);
+moveModalOverlay.addEventListener('click', (e) => {
+  if (e.target === moveModalOverlay) closeMoveModal();
+});
+
+// ---------------- View Switching ----------------
+
+function showHomeView(): void {
+  homeView.classList.remove('hidden');
+  studioView.classList.add('hidden');
+  backToLibraryBtn.classList.add('hidden');
+  brandHeader.classList.remove('hidden');
+}
+
+function showStudioView(): void {
+  homeView.classList.add('hidden');
+  studioView.classList.remove('hidden');
+  backToLibraryBtn.classList.remove('hidden');
+  brandHeader.classList.add('hidden');
+}
+
+async function navigateBackToLibrary(): Promise<void> {
+  if (isSeparating) {
+    showToast('Please wait for AI vocal separation to finish so your stems save.');
+    return;
+  }
+  await flushProjectMetaSave();
+  engine.stop();
+  activeProject = null;
+  currentFile = null;
+  showHomeView();
+  await refreshLibrary();
+}
+
+backToLibraryBtn.addEventListener('click', () => void navigateBackToLibrary());
+
+// ---------------- Home Library Rendering ----------------
+
+function getBreadcrumbChain(folderId: string | null): FolderRecord[] {
+  const chain: FolderRecord[] = [];
+  let cursor = folderId;
+  const visited = new Set<string>();
+  while (cursor && !visited.has(cursor)) {
+    visited.add(cursor);
+    const f = allFolders.find((item) => item.id === cursor);
+    if (!f) break;
+    chain.unshift(f);
+    cursor = f.parentId;
+  }
+  return chain;
+}
+
+function countItemsInFolder(folderId: string): { folders: number; projects: number } {
+  const directFolders = allFolders.filter((f) => f.parentId === folderId).length;
+  const directProjects = allProjects.filter((p) => p.folderId === folderId).length;
+  return { folders: directFolders, projects: directProjects };
+}
+
+function renderBreadcrumbs(): void {
+  folderBreadcrumbs.innerHTML = '';
+  const chain = getBreadcrumbChain(currentFolderId);
+
+  const rootBtn = document.createElement('button');
+  rootBtn.type = 'button';
+  rootBtn.className = `crumb-btn${chain.length === 0 ? ' active' : ''}`;
+  rootBtn.textContent = 'My Projects';
+  if (chain.length > 0) {
+    rootBtn.addEventListener('click', () => {
+      currentFolderId = null;
+      searchQuery = '';
+      librarySearchInput.value = '';
+      renderLibrary();
+    });
+  }
+  folderBreadcrumbs.appendChild(rootBtn);
+
+  chain.forEach((folder, idx) => {
+    const sep = document.createElement('span');
+    sep.className = 'crumb-sep';
+    sep.textContent = '›';
+    folderBreadcrumbs.appendChild(sep);
+
+    const isLast = idx === chain.length - 1;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `crumb-btn${isLast ? ' active' : ''}`;
+    btn.textContent = folder.name;
+    if (!isLast) {
+      btn.addEventListener('click', () => {
+        currentFolderId = folder.id;
+        searchQuery = '';
+        librarySearchInput.value = '';
+        renderLibrary();
+      });
+    }
+    folderBreadcrumbs.appendChild(btn);
+  });
+}
+
+function renderLibrary(): void {
+  // Ensure currentFolderId still exists
+  if (currentFolderId && !allFolders.some((f) => f.id === currentFolderId)) {
+    currentFolderId = null;
+  }
+
+  renderBreadcrumbs();
+
+  const hasAnyItemsAtAll = allFolders.length > 0 || allProjects.length > 0;
+  librarySearchWrap.classList.toggle('hidden', !hasAnyItemsAtAll);
+
+  const q = searchQuery.trim().toLowerCase();
+  const visibleFolders = q
+    ? allFolders.filter((f) => f.name.toLowerCase().includes(q))
+    : allFolders.filter((f) => f.parentId === currentFolderId);
+
+  const visibleProjects = q
+    ? allProjects.filter(
+        (p) =>
+          p.name.toLowerCase().includes(q) ||
+          p.fileName.toLowerCase().includes(q) ||
+          (p.detectedKey?.label.toLowerCase().includes(q) ?? false)
+      )
+    : allProjects.filter((p) => p.folderId === currentFolderId);
+
+  // Render folders
+  foldersList.innerHTML = '';
+  foldersSection.classList.toggle('hidden', visibleFolders.length === 0);
+  for (const folder of visibleFolders) {
+    const counts = countItemsInFolder(folder.id);
+    const countParts: string[] = [];
+    if (counts.folders > 0) {
+      countParts.push(`${counts.folders} ${counts.folders === 1 ? 'folder' : 'folders'}`);
+    }
+    if (counts.projects > 0) {
+      countParts.push(`${counts.projects} ${counts.projects === 1 ? 'project' : 'projects'}`);
+    }
+    const countText = countParts.length > 0 ? countParts.join(', ') : 'Empty';
+
+    const card = document.createElement('div');
+    card.className = 'folder-card';
+    card.setAttribute('role', 'button');
+    card.tabIndex = 0;
+
+    const main = document.createElement('div');
+    main.className = 'folder-card-main';
+    main.innerHTML = `<span class="folder-icon" aria-hidden="true">📁</span>`;
+
+    const info = document.createElement('div');
+    info.className = 'folder-info';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'folder-name';
+    nameEl.textContent = folder.name;
+    const countEl = document.createElement('div');
+    countEl.className = 'folder-count';
+    countEl.textContent = countText;
+    info.append(nameEl, countEl);
+    main.appendChild(info);
+
+    const actions = document.createElement('div');
+    actions.className = 'item-actions';
+
+    const renameBtn = document.createElement('button');
+    renameBtn.type = 'button';
+    renameBtn.className = 'mini-icon-btn';
+    renameBtn.textContent = '✎';
+    renameBtn.title = 'Rename folder';
+    renameBtn.setAttribute('aria-label', `Rename folder ${folder.name}`);
+    renameBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openNameModal({
+        title: 'Rename Folder',
+        label: 'Folder name',
+        initialValue: folder.name,
+        submitLabel: 'Rename',
+        onSubmit: async (newName) => {
+          await renameFolder(folder.id, newName);
+          await refreshLibrary();
+          showToast(`Renamed folder to "${newName}"`);
+        },
+      });
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'mini-icon-btn danger';
+    delBtn.textContent = '🗑';
+    delBtn.title = 'Delete folder';
+    delBtn.setAttribute('aria-label', `Delete folder ${folder.name}`);
+    delBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const parentName = getFolderName(folder.parentId);
+      openConfirmModal({
+        title: `Delete "${folder.name}"?`,
+        body: `This deletes the folder only. Any projects or subfolders inside will be safely moved to "${parentName}".`,
+        confirmLabel: 'Delete Folder',
+        onConfirm: async () => {
+          await deleteFolder(folder.id);
+          await refreshLibrary();
+          showToast(`Deleted folder "${folder.name}"`);
+        },
+      });
+    });
+
+    actions.append(renameBtn, delBtn);
+    card.append(main, actions);
+
+    const openFolder = () => {
+      currentFolderId = folder.id;
+      searchQuery = '';
+      librarySearchInput.value = '';
+      renderLibrary();
+    };
+    card.addEventListener('click', openFolder);
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openFolder();
+      }
+    });
+
+    foldersList.appendChild(card);
+  }
+
+  // Render projects
+  projectsList.innerHTML = '';
+  projectsSection.classList.toggle('hidden', visibleProjects.length === 0);
+  for (const project of visibleProjects) {
+    const card = document.createElement('div');
+    card.className = 'project-card';
+    card.setAttribute('role', 'button');
+    card.tabIndex = 0;
+
+    const main = document.createElement('div');
+    main.className = 'project-card-main';
+
+    const top = document.createElement('div');
+    top.className = 'project-card-top';
+
+    const title = document.createElement('span');
+    title.className = 'project-card-name';
+    title.textContent = project.name;
+
+    const statusBadge = document.createElement('span');
+    statusBadge.className = `badge ${project.hasSeparatedStems ? 'badge-ready' : 'badge-neutral'}`;
+    statusBadge.textContent = project.hasSeparatedStems ? 'AI Stems Saved' : 'Original Only';
+
+    top.append(title, statusBadge);
+
+    const metaParts: string[] = [formatTime(project.duration)];
+    if (project.detectedKey) {
+      const keyLabel =
+        project.semitones !== 0
+          ? `${project.detectedKey.label} → ${transposeKey(project.detectedKey, project.semitones)}`
+          : project.detectedKey.label;
+      metaParts.push(keyLabel);
+    }
+    if (project.semitones !== 0) {
+      metaParts.push(`${project.semitones > 0 ? '+' : ''}${project.semitones} st`);
+    }
+    if (project.hasSeparatedStems) {
+      metaParts.push(`Vocals ${Math.round(project.vocalLevel * 100)}%`);
+    }
+    if (q && project.folderId) {
+      metaParts.push(`📁 ${getFolderName(project.folderId)}`);
+    }
+    if (project.storageBytes > 0) {
+      metaParts.push(formatBytes(project.storageBytes));
+    }
+
+    const meta = document.createElement('div');
+    meta.className = 'project-card-meta';
+    meta.textContent = metaParts.join(' • ');
+
+    main.append(top, meta);
+
+    const actions = document.createElement('div');
+    actions.className = 'item-actions';
+
+    const renameBtn = document.createElement('button');
+    renameBtn.type = 'button';
+    renameBtn.className = 'mini-icon-btn';
+    renameBtn.textContent = '✎';
+    renameBtn.title = 'Rename project';
+    renameBtn.setAttribute('aria-label', `Rename project ${project.name}`);
+    renameBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openNameModal({
+        title: 'Rename Project',
+        label: 'Project name',
+        initialValue: project.name,
+        submitLabel: 'Rename',
+        onSubmit: async (newName) => {
+          await updateProjectMeta(project.id, { name: newName });
+          await refreshLibrary();
+          showToast(`Renamed to "${newName}"`);
+        },
+      });
+    });
+
+    const moveBtn = document.createElement('button');
+    moveBtn.type = 'button';
+    moveBtn.className = 'mini-icon-btn';
+    moveBtn.textContent = '📁';
+    moveBtn.title = 'Move to folder';
+    moveBtn.setAttribute('aria-label', `Move project ${project.name} to folder`);
+    moveBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openMoveModal(project);
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'mini-icon-btn danger';
+    delBtn.textContent = '🗑';
+    delBtn.title = 'Delete project';
+    delBtn.setAttribute('aria-label', `Delete project ${project.name}`);
+    delBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openConfirmModal({
+        title: `Delete "${project.name}"?`,
+        body: project.hasSeparatedStems
+          ? `This permanently deletes the project and its saved AI vocal stems (${formatBytes(project.storageBytes)}) from this device.`
+          : 'This permanently deletes this saved project from your device.',
+        confirmLabel: 'Delete Project',
+        onConfirm: async () => {
+          await deleteProject(project.id);
+          await refreshLibrary();
+          showToast(`Deleted "${project.name}"`);
+        },
+      });
+    });
+
+    actions.append(renameBtn, moveBtn, delBtn);
+    card.append(main, actions);
+
+    const openProj = () => void openSavedProject(project);
+    card.addEventListener('click', openProj);
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openProj();
+      }
+    });
+
+    projectsList.appendChild(card);
+  }
+
+  const isEmptyView = visibleFolders.length === 0 && visibleProjects.length === 0;
+  libraryEmptySearch.classList.toggle('hidden', !(q && isEmptyView));
+  dropZone.classList.toggle('hidden', !(!q && isEmptyView));
+}
+
+async function refreshLibrary(): Promise<void> {
+  try {
+    const [folders, projects] = await Promise.all([listFolders(), listProjects()]);
+    allFolders = folders;
+    allProjects = projects;
+    renderLibrary();
+  } catch (err) {
+    console.warn('Could not load saved library:', err);
+  }
+}
+
+// ---------------- Auto-Save Helpers ----------------
+
+async function flushProjectMetaSave(): Promise<void> {
+  if (metaSaveTimer !== null) {
+    window.clearTimeout(metaSaveTimer);
+    metaSaveTimer = null;
+  }
+  if (!activeProject) return;
+
+  const { loopStart, loopEnd } = engine.getLoopRange();
+  try {
+    const updated = await updateProjectMeta(activeProject.id, {
+      vocalLevel: engine.getVocalLevel(),
+      semitones,
+      cents,
+      loopStart,
+      loopEnd,
+      detectedKey,
+    });
+    if (updated) {
+      activeProject = updated;
+      setSaveState('Saved locally', false);
+    }
+  } catch (err) {
+    console.warn('Auto-save failed:', err);
+  }
+}
+
+function scheduleProjectMetaSave(): void {
+  if (!activeProject) return;
+  setSaveState('Saving…', true);
+  if (metaSaveTimer !== null) window.clearTimeout(metaSaveTimer);
+  metaSaveTimer = window.setTimeout(() => {
+    void flushProjectMetaSave();
+  }, 260);
+}
+
+// ---------------- Waveform & Studio UI ----------------
 
 function buildWaveformPeaks(buffer: AudioBuffer, bars = 180): Float32Array {
   const ch = buffer.getChannelData(0);
@@ -193,7 +895,6 @@ function drawWaveform(snap: PlaybackSnapshot): void {
   const dur = snap.duration || 1;
   const progress = Math.max(0, Math.min(1, snap.currentTime / dur));
 
-  // Draw A/B loop highlight
   if (snap.loopStart !== null) {
     const xA = (snap.loopStart / dur) * cssWidth;
     const xB = snap.loopEnd !== null ? (snap.loopEnd / dur) * cssWidth : cssWidth;
@@ -216,7 +917,6 @@ function drawWaveform(snap: PlaybackSnapshot): void {
     }
   }
 
-  // Playhead line
   const playX = progress * cssWidth;
   ctx.fillStyle = '#f8fafc';
   ctx.fillRect(Math.max(0, playX - 1), 0, 2, cssHeight);
@@ -282,12 +982,12 @@ function updatePitchUI(): void {
   centsValue.textContent = `${cents > 0 ? '+' : ''}${cents}¢`;
 
   originalKeyValue.textContent = detectedKey ? detectedKey.label : '—';
-  transposedKeyValue.textContent = detectedKey
-    ? transposeKey(detectedKey, semitones)
-    : '—';
+  transposedKeyValue.textContent = detectedKey ? transposeKey(detectedKey, semitones) : '—';
 
   engine.setPitch(semitones, cents, settings.formantCompensation);
 }
+
+// ---------------- AI Separation Progress ----------------
 
 let aiStartTimeMs: number | null = null;
 let aiElapsedTimer: number | null = null;
@@ -357,12 +1057,24 @@ function setAiStatus(
 
 async function refreshDeviceAndCacheInfo(): Promise<void> {
   hardwareStatus.textContent = getHardwareCapabilitySummary();
+
+  try {
+    const stats = await getLibraryStorageStats();
+    const quotaNote =
+      stats.quotaBytes && stats.usageBytes !== null
+        ? ` (${formatBytes(stats.usageBytes)} / ${formatBytes(stats.quotaBytes)} browser storage)`
+        : '';
+    libraryStorageStatus.textContent = `Saved projects: ${stats.projectCount} (${stats.separatedCount} with AI stems), ${stats.folderCount} ${stats.folderCount === 1 ? 'folder' : 'folders'} • ${formatBytes(stats.totalBytes)}${quotaNote}`;
+  } catch {
+    libraryStorageStatus.textContent = 'Project storage info unavailable.';
+  }
+
   try {
     const info = await inspectModelCache();
     if (info.count === 0) {
       cacheStatus.textContent = 'No AI models cached yet (downloads automatically on first separation).';
     } else {
-      cacheStatus.textContent = `Cached locally (${info.count}): ${info.entries.join(', ')}`;
+      cacheStatus.textContent = `Cached AI models (${info.count}): ${info.entries.join(', ')}`;
     }
   } catch {
     cacheStatus.textContent = 'Cache info unavailable in this browser context.';
@@ -371,16 +1083,18 @@ async function refreshDeviceAndCacheInfo(): Promise<void> {
 
 async function runAiSeparation(): Promise<void> {
   if (!currentFile || isSeparating) return;
+  const projectForRun = activeProject;
   isSeparating = true;
   runAiBtn.disabled = true;
   saveTrackBtn.disabled = true;
+  changeTrackBtn.disabled = true;
 
   aiStartTimeMs = performance.now();
   aiLastPercent = 0;
   aiElapsedTimer = window.setInterval(updateAiMetaText, 1000);
 
   try {
-    const ctx = await engine.ensureContext();
+    const ctx = await engine.ensureContext(false);
     const result = await separateAudioLocally(
       currentFile,
       settings.aiModel,
@@ -399,22 +1113,51 @@ async function runAiSeparation(): Promise<void> {
     stopAiElapsedTimer();
 
     engine.setSeparatedStems(result.instrumental, result.vocals);
-    // Default straight to 0% vocals after separation so Dad hears the backing track immediately
+    // Default straight to 0% vocals after separation so backing track plays immediately
     engine.setVocalLevel(0);
     updateVocalUI();
     syncSettingsUI();
 
-    const modelLabel =
-      result.modelId === 'UVR_MDXNET_KARA_2' ? 'Karaoke (backing kept)' : result.modelId;
+    let savedOk = false;
+    if (projectForRun) {
+      setSaveState('Saving stems…', true);
+      try {
+        const updated = await saveProjectStems({
+          projectId: projectForRun.id,
+          instrumental: result.instrumental,
+          vocals: result.vocals,
+          aiModelId: result.modelId,
+          vocalLevel: 0,
+          stemsSwapped: false,
+        });
+        if (updated) {
+          if (activeProject?.id === updated.id) {
+            activeProject = updated;
+          }
+          savedOk = true;
+          setSaveState('Saved locally', false);
+        }
+      } catch (saveErr) {
+        console.warn('Failed to persist stems:', saveErr);
+        setSaveState('Not saved (storage full)', true);
+      }
+    }
+
+    const modelLabel = formatModelLabel(result.modelId);
     setAiStatus(
       'AI Ready',
       'badge-ready',
-      `Separated with ${modelLabel} in ${formatTime(totalSec)}`,
+      `Separated with ${modelLabel} in ${formatTime(totalSec)}${savedOk ? ' • Saved to device' : ''}`,
       false
     );
     runAiBtn.textContent = 'Re-run AI';
     swapStemsBtn.classList.remove('hidden');
-    showToast('Vocals separated! Slide Vocal Level live while playing.');
+    showToast(
+      savedOk
+        ? 'Vocals separated & saved to this device!'
+        : 'Vocals separated! (Could not save stems — check device storage)'
+    );
+    void refreshLibrary();
     void refreshDeviceAndCacheInfo();
   } catch (err) {
     stopAiElapsedTimer();
@@ -426,30 +1169,37 @@ async function runAiSeparation(): Promise<void> {
     isSeparating = false;
     runAiBtn.disabled = false;
     saveTrackBtn.disabled = false;
+    changeTrackBtn.disabled = false;
   }
 }
 
+// ---------------- Creating & Opening Projects ----------------
+
 async function handleFileSelected(file: File): Promise<void> {
   if (!file) return;
+  if (isSeparating) {
+    showToast('Please wait for the current AI separation to finish.');
+    return;
+  }
+
+  await flushProjectMetaSave();
+  activeProject = null;
   currentFile = file;
   detectedKey = null;
   semitones = 0;
   cents = 0;
   engine.setVocalLevel(1.0);
 
-  dropZone.classList.add('hidden');
-  trackBanner.classList.remove('hidden');
-  playerCard.classList.remove('hidden');
-  vocalCard.classList.remove('hidden');
-  pitchCard.classList.remove('hidden');
-  exportCard.classList.remove('hidden');
-
-  trackNameEl.textContent = file.name;
+  showStudioView();
+  trackNameEl.textContent = file.name.replace(/\.[^/.]+$/, '') || file.name;
   trackSubEl.textContent = 'Decoding audio…';
+  currentProjectFolderBtn.textContent = `📁 ${getFolderName(currentFolderId)}`;
+  setSaveState('Saving…', true);
   originalKeyValue.textContent = 'Detecting…';
   transposedKeyValue.textContent = '—';
   swapStemsBtn.classList.add('hidden');
   runAiBtn.textContent = 'Strip Vocals (AI)';
+  exportProgressText.classList.add('hidden');
 
   try {
     const decoded = await engine.loadFile(file);
@@ -461,11 +1211,30 @@ async function handleFileSelected(file: File): Promise<void> {
     trackSubEl.textContent = `${formatTime(decoded.duration)} • ${(decoded.sampleRate / 1000).toFixed(1)} kHz • ${decoded.numberOfChannels}ch`;
     durationLabel.textContent = formatTime(decoded.duration);
 
-    // Detect musical key locally
     detectedKey = detectMusicalKey(decoded);
     updatePitchUI();
     updateVocalUI();
     drawWaveform(lastSnapshot);
+
+    try {
+      const created = await createProjectFromFile({
+        file,
+        folderId: currentFolderId,
+        duration: decoded.duration,
+        sampleRate: decoded.sampleRate,
+        numberOfChannels: decoded.numberOfChannels,
+        detectedKey,
+      });
+      activeProject = created;
+      trackNameEl.textContent = created.name;
+      updateCurrentProjectFolderPill();
+      setSaveState('Saved locally', false);
+      void refreshLibrary();
+    } catch (saveErr) {
+      console.warn('Could not save project to IndexedDB:', saveErr);
+      setSaveState('Unsaved (storage full)', true);
+      showToast('Loaded song, but could not save to device storage.');
+    }
 
     if (settings.autoSeparate) {
       await runAiSeparation();
@@ -475,18 +1244,119 @@ async function handleFileSelected(file: File): Promise<void> {
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Could not decode audio file';
     trackSubEl.textContent = msg;
+    setSaveState('Error', true);
     showToast(`Could not load track: ${msg}`);
   }
 }
 
-// Playback tick updates
+async function openSavedProject(project: ProjectRecord): Promise<void> {
+  if (isSeparating) {
+    showToast('Please wait for the current AI separation to finish.');
+    return;
+  }
+
+  await flushProjectMetaSave();
+  activeProject = project;
+  currentFile = null;
+  detectedKey = project.detectedKey;
+  semitones = project.semitones;
+  cents = project.cents;
+
+  showStudioView();
+  trackNameEl.textContent = project.name;
+  trackSubEl.textContent = 'Loading saved audio…';
+  updateCurrentProjectFolderPill();
+  setSaveState('Loading…', true);
+  memoryWarning.classList.add('hidden');
+  exportProgressText.classList.add('hidden');
+  setAiStatus('Loading…', 'badge-working', 'Loading saved project from device…', {
+    percent: null,
+    detail: project.hasSeparatedStems ? 'Loading saved AI vocal stems' : 'Decoding saved track',
+  });
+
+  try {
+    const ctx = await engine.ensureContext(false);
+    const loaded = await loadProjectAudio(project.id, ctx);
+    currentFile = loaded.originalFile;
+
+    if (loaded.instrumentalBuffer && loaded.vocalsBuffer) {
+      await engine.loadBuffers({
+        original: loaded.originalBuffer,
+        instrumental: loaded.instrumentalBuffer,
+        vocals: loaded.vocalsBuffer,
+      });
+      waveformPeaks = buildWaveformPeaks(loaded.instrumentalBuffer);
+      engine.setVocalLevel(project.vocalLevel);
+      engine.setLoopRange(project.loopStart, project.loopEnd);
+
+      const dur = loaded.instrumentalBuffer.duration;
+      const sr = loaded.instrumentalBuffer.sampleRate;
+      const ch = loaded.instrumentalBuffer.numberOfChannels;
+      trackSubEl.textContent = `${formatTime(dur)} • ${(sr / 1000).toFixed(1)} kHz • ${ch}ch`;
+      durationLabel.textContent = formatTime(dur);
+
+      setAiStatus(
+        'AI Ready',
+        'badge-ready',
+        `Saved stems ready (${formatModelLabel(project.aiModelId)})`,
+        false
+      );
+      runAiBtn.textContent = 'Re-run AI';
+      swapStemsBtn.classList.remove('hidden');
+    } else if (loaded.originalBuffer) {
+      await engine.loadBuffers({
+        original: loaded.originalBuffer,
+        instrumental: loaded.originalBuffer,
+        vocals: null,
+      });
+      waveformPeaks = buildWaveformPeaks(loaded.originalBuffer);
+      engine.setVocalLevel(1.0);
+      engine.setLoopRange(project.loopStart, project.loopEnd);
+
+      const dur = loaded.originalBuffer.duration;
+      const sr = loaded.originalBuffer.sampleRate;
+      const ch = loaded.originalBuffer.numberOfChannels;
+      trackSubEl.textContent = `${formatTime(dur)} • ${(sr / 1000).toFixed(1)} kHz • ${ch}ch`;
+      durationLabel.textContent = formatTime(dur);
+
+      if (!detectedKey) {
+        detectedKey = detectMusicalKey(loaded.originalBuffer);
+        scheduleProjectMetaSave();
+      }
+
+      setAiStatus('Original Only', 'badge-neutral', 'Tap "Strip Vocals (AI)" when ready', false);
+      runAiBtn.textContent = 'Strip Vocals (AI)';
+      swapStemsBtn.classList.add('hidden');
+    } else {
+      throw new Error('Project contains no playable audio.');
+    }
+
+    const durMin = engine.getDuration() / 60;
+    const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
+    memoryWarning.classList.toggle('hidden', !(isMobile && durMin > 7 && !project.hasSeparatedStems));
+
+    updatePitchUI();
+    updateVocalUI();
+    syncSettingsUI();
+    drawWaveform(lastSnapshot);
+    setSaveState('Saved locally', false);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to open project';
+    trackSubEl.textContent = msg;
+    setAiStatus('Load Error', 'badge-error', msg, false);
+    setSaveState('Error', true);
+    showToast(`Could not open project: ${msg}`);
+  }
+}
+
+// ---------------- Playback Tick Updates ----------------
+
 engine.setTickListener((snap) => {
   lastSnapshot = snap;
   currentTimeLabel.textContent = formatTime(snap.currentTime);
   durationLabel.textContent = formatTime(snap.duration);
   playPauseBtn.textContent = snap.isPlaying ? 'Pause' : 'Play';
 
-  // Loop UI
   const hasLoop = snap.loopStart !== null;
   clearLoopBtn.disabled = !hasLoop;
   if (snap.loopStart !== null && snap.loopEnd !== null) {
@@ -497,7 +1367,6 @@ engine.setTickListener((snap) => {
     loopStatus.textContent = '';
   }
 
-  // Live pitch meter
   if (settings.showLivePitch) {
     const p = snap.livePitch;
     if (p && snap.isPlaying) {
@@ -520,25 +1389,78 @@ engine.setTickListener((snap) => {
   drawWaveform(snap);
 });
 
-// File picker & drag/drop
+// ---------------- Event Listeners ----------------
+
+// Home Library controls
+newProjectBtn.addEventListener('click', () => fileInput.click());
 chooseFileBtn.addEventListener('click', () => fileInput.click());
 changeTrackBtn.addEventListener('click', () => fileInput.click());
+
+newFolderBtn.addEventListener('click', () => {
+  openNameModal({
+    title: 'New Folder',
+    label: 'Folder name',
+    placeholder: 'e.g. Sunday Setlist',
+    submitLabel: 'Create Folder',
+    onSubmit: async (name) => {
+      await createFolder(name, currentFolderId);
+      await refreshLibrary();
+      showToast(`Created folder "${name}"`);
+    },
+  });
+});
+
+librarySearchInput.addEventListener('input', () => {
+  searchQuery = librarySearchInput.value;
+  renderLibrary();
+});
+
 fileInput.addEventListener('change', () => {
   const file = fileInput.files?.[0];
   if (file) void handleFileSelected(file);
   fileInput.value = '';
 });
 
-dropZone.addEventListener('dragover', (e) => {
-  e.preventDefault();
-  dropZone.classList.add('drag-over');
+// Drag & drop onto Home view (works both empty and populated!)
+for (const target of [dropZone, homeView]) {
+  target.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    target.classList.add('drag-over');
+  });
+  target.addEventListener('dragleave', () => target.classList.remove('drag-over'));
+  target.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropZone.classList.remove('drag-over');
+    homeView.classList.remove('drag-over');
+    const file = e.dataTransfer?.files?.[0];
+    if (file) void handleFileSelected(file);
+  });
+}
+
+// Studio project rename & folder move
+renameCurrentProjectBtn.addEventListener('click', () => {
+  if (!activeProject) return;
+  const proj = activeProject;
+  openNameModal({
+    title: 'Rename Project',
+    label: 'Project name',
+    initialValue: proj.name,
+    submitLabel: 'Rename',
+    onSubmit: async (newName) => {
+      const updated = await updateProjectMeta(proj.id, { name: newName });
+      if (updated) {
+        activeProject = updated;
+        trackNameEl.textContent = updated.name;
+        void refreshLibrary();
+        showToast(`Renamed to "${updated.name}"`);
+      }
+    },
+  });
 });
-dropZone.addEventListener('dragleave', () => dropZone.classList.remove('drag-over'));
-dropZone.addEventListener('drop', (e) => {
-  e.preventDefault();
-  dropZone.classList.remove('drag-over');
-  const file = e.dataTransfer?.files?.[0];
-  if (file) void handleFileSelected(file);
+
+currentProjectFolderBtn.addEventListener('click', () => {
+  if (!activeProject) return;
+  openMoveModal(activeProject);
 });
 
 // Waveform scrubbing (mouse + touch)
@@ -574,15 +1496,40 @@ playPauseBtn.addEventListener('click', () => {
 });
 skipBackBtn.addEventListener('click', () => engine.skipBy(-5));
 skipFwdBtn.addEventListener('click', () => engine.skipBy(5));
-setLoopABtn.addEventListener('click', () => engine.setLoopA());
-setLoopBBtn.addEventListener('click', () => engine.setLoopB());
-clearLoopBtn.addEventListener('click', () => engine.clearLoop());
+setLoopABtn.addEventListener('click', () => {
+  engine.setLoopA();
+  scheduleProjectMetaSave();
+});
+setLoopBBtn.addEventListener('click', () => {
+  engine.setLoopB();
+  scheduleProjectMetaSave();
+});
+clearLoopBtn.addEventListener('click', () => {
+  engine.clearLoop();
+  scheduleProjectMetaSave();
+});
 
 // AI controls
 runAiBtn.addEventListener('click', () => void runAiSeparation());
-swapStemsBtn.addEventListener('click', () => {
-  if (engine.swapStems()) {
-    showToast('Swapped vocal and backing stems.');
+swapStemsBtn.addEventListener('click', async () => {
+  if (!engine.swapStems()) return;
+  showToast('Swapped vocal and backing stems.');
+  if (activeProject && engine.instrumentalBuffer && engine.vocalsBuffer) {
+    setSaveState('Saving stems…', true);
+    try {
+      const updated = await saveProjectStems({
+        projectId: activeProject.id,
+        instrumental: engine.instrumentalBuffer,
+        vocals: engine.vocalsBuffer,
+        aiModelId: activeProject.aiModelId,
+        vocalLevel: engine.getVocalLevel(),
+        stemsSwapped: !activeProject.stemsSwapped,
+      });
+      if (updated) activeProject = updated;
+      setSaveState('Saved locally', false);
+    } catch {
+      setSaveState('Swap not saved', true);
+    }
   }
 });
 
@@ -591,18 +1538,22 @@ vocalSlider.addEventListener('input', () => {
   const pct = Number(vocalSlider.value);
   engine.setVocalLevel(pct / 100);
   updateVocalUI();
+  scheduleProjectMetaSave();
 });
 presetNoVocals.addEventListener('click', () => {
   engine.setVocalLevel(0);
   updateVocalUI();
+  scheduleProjectMetaSave();
 });
 presetGuide.addEventListener('click', () => {
   engine.setVocalLevel(0.15);
   updateVocalUI();
+  scheduleProjectMetaSave();
 });
 presetOriginal.addEventListener('click', () => {
   engine.setVocalLevel(1.0);
   updateVocalUI();
+  scheduleProjectMetaSave();
 });
 
 // Pitch controls
@@ -610,25 +1561,29 @@ pitchDownBtn.addEventListener('click', () => {
   if (semitones > -12) {
     semitones -= 1;
     updatePitchUI();
+    scheduleProjectMetaSave();
   }
 });
 pitchUpBtn.addEventListener('click', () => {
   if (semitones < 12) {
     semitones += 1;
     updatePitchUI();
+    scheduleProjectMetaSave();
   }
 });
 centsSlider.addEventListener('input', () => {
   cents = Number(centsSlider.value);
   updatePitchUI();
+  scheduleProjectMetaSave();
 });
 resetPitchBtn.addEventListener('click', () => {
   semitones = 0;
   cents = 0;
   updatePitchUI();
+  scheduleProjectMetaSave();
 });
 
-// Save / Export
+// Export audio file
 saveTrackBtn.addEventListener('click', async () => {
   if (!engine.instrumentalBuffer || !currentFile || isExporting) return;
   isExporting = true;
@@ -648,8 +1603,9 @@ saveTrackBtn.addEventListener('click', async () => {
       },
     });
 
+    const baseName = activeProject?.name ? `${activeProject.name}.wav` : currentFile.name;
     const filename = buildExportFilename(
-      currentFile.name,
+      baseName,
       engine.hasSeparatedStems(),
       Math.round(engine.getVocalLevel() * 100),
       semitones,
@@ -667,8 +1623,8 @@ saveTrackBtn.addEventListener('click', async () => {
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 5000);
 
-    exportProgressText.textContent = `Saved: ${filename}`;
-    showToast(`Saved ${filename}`);
+    exportProgressText.textContent = `Exported: ${filename}`;
+    showToast(`Exported ${filename}`);
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Export failed';
     exportProgressText.textContent = `Error: ${msg}`;
@@ -732,11 +1688,23 @@ resetSettingsBtn.addEventListener('click', () => {
   showToast('Settings reset to defaults.');
 });
 
-window.addEventListener('resize', () => drawWaveform(lastSnapshot));
+window.addEventListener('resize', () => {
+  if (!studioView.classList.contains('hidden')) {
+    drawWaveform(lastSnapshot);
+  }
+});
 
-// Keyboard shortcuts on desktop
+// Keyboard shortcuts
 window.addEventListener('keydown', (e) => {
-  if (!currentFile || !settingsOverlay.classList.contains('hidden')) return;
+  if (e.key === 'Escape') {
+    if (!nameModalOverlay.classList.contains('hidden')) closeNameModal();
+    else if (!moveModalOverlay.classList.contains('hidden')) closeMoveModal();
+    else if (!confirmModalOverlay.classList.contains('hidden')) closeConfirmModal();
+    else if (!settingsOverlay.classList.contains('hidden')) settingsOverlay.classList.add('hidden');
+    return;
+  }
+
+  if (studioView.classList.contains('hidden') || !currentFile || isAnyModalOpen()) return;
   if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
   if (e.code === 'Space') {
     e.preventDefault();
@@ -749,7 +1717,12 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-// Initial sync
+// Initial boot
 syncSettingsUI();
 updatePitchUI();
 updateVocalUI();
+showHomeView();
+libraryLoading.classList.remove('hidden');
+void refreshLibrary().finally(() => {
+  libraryLoading.classList.add('hidden');
+});

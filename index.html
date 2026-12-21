@@ -14,11 +14,16 @@
   <body>
     <div id="app" class="app-shell">
       <header class="top-bar">
-        <div class="brand">
-          <img src="/icon.svg" alt="" class="brand-icon" width="32" height="32" />
-          <div>
-            <h1>Track Studio</h1>
-            <p class="subtitle">100% Local Vocal Remover &amp; Pitch Shifter</p>
+        <div class="top-bar-left">
+          <button id="backToLibraryBtn" class="icon-btn back-btn hidden" type="button" aria-label="Back to Projects">
+            ← Projects
+          </button>
+          <div id="brandHeader" class="brand">
+            <img src="/icon.svg" alt="" class="brand-icon" width="32" height="32" />
+            <div>
+              <h1>Track Studio</h1>
+              <p class="subtitle">100% Local Vocal Remover &amp; Pitch Shifter</p>
+            </div>
           </div>
         </div>
         <button id="openSettingsBtn" class="icon-btn" type="button" aria-label="Open Settings" title="Settings">
@@ -31,68 +36,140 @@
       </header>
 
       <main class="main-content">
-        <!-- File Picker / Drop Zone -->
-        <section id="dropZone" class="card drop-zone" aria-label="Load music track">
-          <input id="fileInput" type="file" accept="audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac" hidden />
-          <div class="drop-zone-inner">
-            <button id="chooseFileBtn" class="btn btn-primary btn-large" type="button">
-              Choose a Song
-            </button>
-            <p class="drop-hint">or drag &amp; drop an MP3, WAV, M4A, or FLAC file here</p>
-            <p class="privacy-note">Runs completely on your device — your music is never uploaded.</p>
-          </div>
-        </section>
+        <input id="fileInput" type="file" accept="audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac" hidden />
 
-        <!-- Track Info & AI Status -->
-        <section id="trackBanner" class="card track-banner hidden">
-          <div class="track-header">
-            <div class="track-meta">
-              <div id="trackName" class="track-name">No track loaded</div>
-              <div id="trackSub" class="track-sub">Ready</div>
-            </div>
-            <div class="track-actions">
-              <button id="changeTrackBtn" class="btn btn-ghost btn-sm" type="button">Load Another</button>
-            </div>
-          </div>
-
-          <div id="memoryWarning" class="notice notice-warn hidden">
-            Long track detected (&gt;7 min). AI vocal removal may take a bit longer or use extra memory on mobile phones.
-          </div>
-
-          <div id="aiStatusRow" class="ai-status-row">
-            <div class="ai-status-text">
-              <span id="aiBadge" class="badge badge-neutral">Not separated</span>
-              <span id="aiMessage" class="ai-message"></span>
-            </div>
-            <div class="ai-buttons">
-              <button id="runAiBtn" class="btn btn-secondary btn-sm" type="button">Strip Vocals (AI)</button>
-              <button id="swapStemsBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Swap vocal and backing stems if reversed">
-                Swap Stems
+        <!-- Home Screen: Projects & Folders Library -->
+        <section id="homeView" class="library-view" aria-label="Projects Library">
+          <div class="library-toolbar">
+            <nav id="folderBreadcrumbs" class="breadcrumbs" aria-label="Folder path"></nav>
+            <div class="library-actions">
+              <button id="newProjectBtn" class="btn btn-primary" type="button">
+                + New Project
+              </button>
+              <button id="newFolderBtn" class="btn btn-secondary" type="button">
+                + New Folder
               </button>
             </div>
           </div>
 
-          <div id="aiProgressWrap" class="progress-wrap hidden">
-            <div class="progress-meta-row">
-              <span id="aiProgressDetail" class="progress-detail"></span>
-              <span id="aiProgressMeta" class="progress-meta"></span>
-            </div>
-            <div
-              id="aiProgressTrack"
-              class="progress-track"
-              role="progressbar"
-              aria-label="Vocal separation progress"
-              aria-valuemin="0"
-              aria-valuemax="100"
-              aria-valuenow="0"
-            >
-              <div id="aiProgressBar" class="progress-bar"></div>
-            </div>
+          <div id="librarySearchWrap" class="library-search-wrap hidden">
+            <input
+              id="librarySearchInput"
+              class="text-input search-input"
+              type="search"
+              placeholder="Search folders and projects…"
+              aria-label="Search folders and projects"
+            />
           </div>
+
+          <div id="libraryLoading" class="card library-empty-card hidden">
+            <p class="helper-text" style="margin: 0;">Loading saved projects…</p>
+          </div>
+
+          <!-- Folders Section -->
+          <div id="foldersSection" class="library-section hidden">
+            <h2 class="section-heading">Folders</h2>
+            <div id="foldersList" class="folder-grid"></div>
+          </div>
+
+          <!-- Projects Section -->
+          <div id="projectsSection" class="library-section hidden">
+            <h2 class="section-heading">Projects</h2>
+            <div id="projectsList" class="project-list"></div>
+          </div>
+
+          <div id="libraryEmptySearch" class="card library-empty-card hidden">
+            <p class="helper-text" style="margin: 0;">No matching folders or projects.</p>
+          </div>
+
+          <!-- Empty-state File Picker / Drop Zone -->
+          <section id="dropZone" class="card drop-zone" aria-label="Create new project from song">
+            <div class="drop-zone-inner">
+              <button id="chooseFileBtn" class="btn btn-primary btn-large" type="button">
+                Choose a Song
+              </button>
+              <p class="drop-hint">or drag &amp; drop an MP3, WAV, M4A, or FLAC file here</p>
+              <p class="privacy-note">
+                Runs 100% on your device — separated stems &amp; pitch settings are saved locally so you never have to re-run AI.
+              </p>
+            </div>
+          </section>
         </section>
 
-        <!-- Player Controls -->
-        <section id="playerCard" class="card player-card hidden">
+        <!-- Studio Workspace (Active Project) -->
+        <div id="studioView" class="studio-view hidden">
+          <!-- Track Info & AI Status -->
+          <section id="trackBanner" class="card track-banner">
+            <div class="track-header">
+              <div class="track-meta">
+                <div class="track-title-row">
+                  <div id="trackName" class="track-name">No track loaded</div>
+                  <button
+                    id="renameCurrentProjectBtn"
+                    class="mini-icon-btn"
+                    type="button"
+                    aria-label="Rename project"
+                    title="Rename project"
+                  >
+                    ✎
+                  </button>
+                </div>
+                <div id="trackSub" class="track-sub">Ready</div>
+                <div class="project-pills-row">
+                  <button
+                    id="currentProjectFolderBtn"
+                    class="folder-pill"
+                    type="button"
+                    title="Move project to a folder"
+                  >
+                    📁 My Projects
+                  </button>
+                  <span id="saveStateBadge" class="save-state-pill">Saved locally</span>
+                </div>
+              </div>
+              <div class="track-actions">
+                <button id="changeTrackBtn" class="btn btn-ghost btn-sm" type="button">New Song</button>
+              </div>
+            </div>
+
+            <div id="memoryWarning" class="notice notice-warn hidden">
+              Long track detected (&gt;7 min). AI vocal removal may take a bit longer or use extra memory on mobile phones.
+            </div>
+
+            <div id="aiStatusRow" class="ai-status-row">
+              <div class="ai-status-text">
+                <span id="aiBadge" class="badge badge-neutral">Not separated</span>
+                <span id="aiMessage" class="ai-message"></span>
+              </div>
+              <div class="ai-buttons">
+                <button id="runAiBtn" class="btn btn-secondary btn-sm" type="button">Strip Vocals (AI)</button>
+                <button id="swapStemsBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Swap vocal and backing stems if reversed">
+                  Swap Stems
+                </button>
+              </div>
+            </div>
+
+            <div id="aiProgressWrap" class="progress-wrap hidden">
+              <div class="progress-meta-row">
+                <span id="aiProgressDetail" class="progress-detail"></span>
+                <span id="aiProgressMeta" class="progress-meta"></span>
+              </div>
+              <div
+                id="aiProgressTrack"
+                class="progress-track"
+                role="progressbar"
+                aria-label="Vocal separation progress"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow="0"
+              >
+                <div id="aiProgressBar" class="progress-bar"></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Player Controls -->
+          <section id="playerCard" class="card player-card">
           <div class="waveform-wrap">
             <canvas id="waveformCanvas" height="96" aria-label="Audio waveform scrubber"></canvas>
             <div class="time-row">
@@ -122,7 +199,7 @@
         </section>
 
         <!-- Vocal Level Card -->
-        <section id="vocalCard" class="card control-card hidden">
+        <section id="vocalCard" class="card control-card">
           <div class="card-title-row">
             <h2>Vocal Level</h2>
             <span id="vocalPercentLabel" class="big-value">100%</span>
@@ -158,7 +235,7 @@
         </section>
 
         <!-- Pitch & Key Card -->
-        <section id="pitchCard" class="card control-card hidden">
+        <section id="pitchCard" class="card control-card">
           <div class="card-title-row">
             <h2>Pitch &amp; Key</h2>
             <button id="resetPitchBtn" class="btn btn-ghost btn-sm" type="button">Reset Pitch</button>
@@ -234,18 +311,19 @@
         </section>
 
         <!-- Save / Export Card -->
-        <section id="exportCard" class="card export-card hidden">
+        <section id="exportCard" class="card export-card">
           <div class="export-info">
-            <h2>Save Final Track</h2>
+            <h2>Export Audio File</h2>
             <p id="exportSummary" class="helper-text">
-              Exports with your current vocal level and pitch shift.
+              Downloads a finished track with your current vocal level and pitch shift.
             </p>
           </div>
           <button id="saveTrackBtn" class="btn btn-success btn-large" type="button">
-            Save Track (<span id="exportFormatBadge">WAV</span>)
+            Export Track (<span id="exportFormatBadge">WAV</span>)
           </button>
           <div id="exportProgressText" class="helper-text hidden"></div>
         </section>
+        </div>
       </main>
     </div>
 
@@ -314,7 +392,7 @@
                 <small>Downloaded once and cached locally on this device</small>
               </span>
               <select id="settingAiModel">
-                <option value="UVR_MDXNET_KARA_2">Karaoke — Keep Backing Harmonies (~30 MB, Faster)</option>
+                <option value="UVR_MDXNET_KARA_2">Karaoke — Keep Backing Harmonies (~50 MB, Faster)</option>
                 <option value="UVR-MDX-NET-Voc_FT">Strip All Vocals — Lead + Backing (~67 MB)</option>
                 <option value="Kim_Vocal_2">Strip All Vocals Alt — Kim Vocal 2 (~67 MB)</option>
               </select>
@@ -323,7 +401,7 @@
             <label class="toggle-row">
               <span>
                 <strong>Auto-Run AI on Song Load</strong>
-                <small>Start vocal separation automatically when picking a file</small>
+                <small>Start vocal separation automatically when creating a new project</small>
               </span>
               <input id="settingAutoSeparate" type="checkbox" />
             </label>
@@ -342,7 +420,7 @@
 
             <label class="select-row">
               <span>
-                <strong>Saved File Format</strong>
+                <strong>Exported File Format</strong>
                 <small>WAV is fastest &amp; lossless; MP3 is smaller for sharing on phones</small>
               </span>
               <select id="settingExportFormat">
@@ -353,13 +431,67 @@
           </div>
 
           <div class="settings-group">
-            <h3>Device &amp; Cached AI Models</h3>
+            <h3>Device, Projects &amp; AI Cache</h3>
             <div id="hardwareStatus" class="status-pill">Checking device capabilities…</div>
+            <div id="libraryStorageStatus" class="cache-status">Checking saved projects…</div>
             <div id="cacheStatus" class="cache-status">Checking cached models…</div>
             <div class="settings-footer-actions">
               <button id="clearCacheBtn" class="btn btn-ghost btn-sm" type="button">Clear Model Cache</button>
               <button id="resetSettingsBtn" class="btn btn-ghost btn-sm" type="button">Reset Defaults</button>
             </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Name Modal (Create Folder / Rename Folder / Rename Project) -->
+    <div id="nameModalOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="nameModalTitle">
+      <div class="modal-sheet modal-sheet-compact">
+        <div class="modal-header">
+          <h2 id="nameModalTitle">Rename</h2>
+          <button id="nameModalCloseBtn" class="icon-btn" type="button" aria-label="Close">✕</button>
+        </div>
+        <form id="nameModalForm" class="modal-body">
+          <label class="field-label" for="nameModalInput" id="nameModalLabel">Name</label>
+          <input id="nameModalInput" class="text-input" type="text" maxlength="100" autocomplete="off" required />
+          <div class="modal-actions">
+            <button id="nameModalCancelBtn" class="btn btn-ghost" type="button">Cancel</button>
+            <button id="nameModalSaveBtn" class="btn btn-primary" type="submit">Save</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Move Project Modal -->
+    <div id="moveModalOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="moveModalTitle">
+      <div class="modal-sheet modal-sheet-compact">
+        <div class="modal-header">
+          <h2 id="moveModalTitle">Move to Folder</h2>
+          <button id="moveModalCloseBtn" class="icon-btn" type="button" aria-label="Close">✕</button>
+        </div>
+        <div class="modal-body">
+          <p id="moveModalSub" class="helper-text" style="margin: 0;"></p>
+          <div id="moveFolderList" class="move-folder-list"></div>
+          <div class="modal-actions">
+            <button id="moveNewFolderBtn" class="btn btn-secondary btn-sm" type="button">+ New Folder</button>
+            <button id="moveModalCancelBtn" class="btn btn-ghost btn-sm" type="button">Close</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Confirm Delete Modal -->
+    <div id="confirmModalOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+      <div class="modal-sheet modal-sheet-compact">
+        <div class="modal-header">
+          <h2 id="confirmModalTitle">Confirm</h2>
+          <button id="confirmModalCloseBtn" class="icon-btn" type="button" aria-label="Close">✕</button>
+        </div>
+        <div class="modal-body">
+          <p id="confirmModalBody" class="helper-text" style="margin: 0;"></p>
+          <div class="modal-actions">
+            <button id="confirmModalCancelBtn" class="btn btn-ghost" type="button">Cancel</button>
+            <button id="confirmModalOkBtn" class="btn btn-danger" type="button">Delete</button>
           </div>
         </div>
       </div>

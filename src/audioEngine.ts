@@ -116,6 +116,22 @@ export class TrackAudioEngine {
     return decoded;
   }
 
+  public async loadBuffers(params: {
+    original: AudioBuffer | null;
+    instrumental: AudioBuffer;
+    vocals: AudioBuffer | null;
+  }): Promise<void> {
+    this.stop();
+    this.clearLoop();
+    this.pausedOffset = 0;
+
+    await this.ensureContext(false);
+    this.originalBuffer = params.original;
+    this.instrumentalBuffer = params.instrumental;
+    this.vocalsBuffer = params.vocals;
+    this.emitSnapshot(null);
+  }
+
   public setSeparatedStems(instrumental: AudioBuffer, vocals: AudioBuffer): void {
     const wasPlaying = this.isPlaying;
     const pos = this.getCurrentTime();
@@ -225,6 +241,16 @@ export class TrackAudioEngine {
     this.loopStart = null;
     this.loopEnd = null;
     this.emitSnapshot(null);
+  }
+
+  public setLoopRange(loopStart: number | null, loopEnd: number | null): void {
+    this.loopStart = loopStart;
+    this.loopEnd = loopEnd;
+    this.emitSnapshot(null);
+  }
+
+  public getLoopRange(): { loopStart: number | null; loopEnd: number | null } {
+    return { loopStart: this.loopStart, loopEnd: this.loopEnd };
   }
 
   public async play(): Promise<void> {
