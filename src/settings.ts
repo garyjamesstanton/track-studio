@@ -17,6 +17,7 @@ export interface AiModelInfo {
   id: AiModelId;
   shortLabel: string;
   optionLabel: string;
+  summary: string;
   tier: 'fast' | 'hq' | 'studio';
   architecture: AiModelArchitecture;
   sizeMb: number;
@@ -31,11 +32,22 @@ export interface AiModelInfo {
   };
 }
 
+export const AI_MODEL_IDS: readonly AiModelId[] = [
+  'UVR_MDXNET_KARA_2',
+  'UVR-MDX-NET-Inst_HQ_4',
+  'UVR-MDX-NET-Inst_HQ_3',
+  'UVR-MDX-NET-Voc_FT',
+  'Kim_Vocal_2',
+  'UVR_MDXNET_Main',
+  'HTDemucs',
+];
+
 export const AI_MODEL_CATALOG: Record<AiModelId, AiModelInfo> = {
   UVR_MDXNET_KARA_2: {
     id: 'UVR_MDXNET_KARA_2',
     shortLabel: 'Karaoke (backing kept)',
     optionLabel: 'Karaoke — Keep Backing Harmonies (~50 MB, Fastest)',
+    summary: 'Strips lead vocals while keeping backing harmonies intact. Fastest on phones.',
     tier: 'fast',
     architecture: 'mdx',
     sizeMb: 50,
@@ -53,6 +65,7 @@ export const AI_MODEL_CATALOG: Record<AiModelId, AiModelInfo> = {
     id: 'UVR-MDX-NET-Inst_HQ_4',
     shortLabel: 'Inst HQ 4 (clean backing)',
     optionLabel: 'Inst HQ 4 — Cleanest Backing Track (~56 MB, Fast HQ)',
+    summary: 'Latest UVR HQ instrumental specialist — crisp backing tracks & minimal bleed.',
     tier: 'hq',
     architecture: 'mdx',
     sizeMb: 56,
@@ -69,6 +82,7 @@ export const AI_MODEL_CATALOG: Record<AiModelId, AiModelInfo> = {
     id: 'UVR-MDX-NET-Inst_HQ_3',
     shortLabel: 'Inst HQ 3 (natural backing)',
     optionLabel: 'Inst HQ 3 — Natural Instrumentals (~64 MB)',
+    summary: '6144-FFT instrumental specialist tuned for warm, natural instrument tone.',
     tier: 'hq',
     architecture: 'mdx',
     sizeMb: 64,
@@ -85,6 +99,7 @@ export const AI_MODEL_CATALOG: Record<AiModelId, AiModelInfo> = {
     id: 'UVR-MDX-NET-Voc_FT',
     shortLabel: 'Voc FT (all vocals)',
     optionLabel: 'Voc FT — Strip All Vocals, Lead + Backing (~64 MB)',
+    summary: 'Fine-tuned 7680-FFT vocal specialist removing both lead and backing vocals.',
     tier: 'hq',
     architecture: 'mdx',
     sizeMb: 64,
@@ -101,6 +116,7 @@ export const AI_MODEL_CATALOG: Record<AiModelId, AiModelInfo> = {
     id: 'Kim_Vocal_2',
     shortLabel: 'Kim Vocal 2',
     optionLabel: 'Kim Vocal 2 — High-Accuracy Vocals (~64 MB)',
+    summary: 'High-accuracy 7680-FFT vocal model for dense mixes and clean acapellas.',
     tier: 'hq',
     architecture: 'mdx',
     sizeMb: 64,
@@ -117,6 +133,7 @@ export const AI_MODEL_CATALOG: Record<AiModelId, AiModelInfo> = {
     id: 'UVR_MDXNET_Main',
     shortLabel: 'MDX-Net Main',
     optionLabel: 'MDX-Net Main — Classic All-Rounder (~64 MB)',
+    summary: 'Classic general-purpose full vocal-removal model.',
     tier: 'hq',
     architecture: 'mdx',
     sizeMb: 64,
@@ -133,6 +150,7 @@ export const AI_MODEL_CATALOG: Record<AiModelId, AiModelInfo> = {
     id: 'HTDemucs',
     shortLabel: 'HT-Demucs (Studio)',
     optionLabel: 'HT-Demucs — Hybrid Transformer Studio Flagship (~172 MB, Slower on Phones)',
+    summary: 'Meta Hybrid Transformer (waveform + spectrogram) — studio quality, slower on phones.',
     tier: 'studio',
     architecture: 'htdemucs',
     sizeMb: 172,

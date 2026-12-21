@@ -657,7 +657,7 @@ async function separateWithHtDemucs(options: {
     const completedSet = new Set<number>();
     if (projectId && resumeFromCheckpoint) {
       try {
-        const saved = await loadSeparationCheckpoint(projectId);
+        const saved = await loadSeparationCheckpoint(projectId, modelInfo.id);
         const m = saved.meta;
         const compatible =
           m !== null &&
@@ -679,7 +679,7 @@ async function separateWithHtDemucs(options: {
             }
           }
         } else if (m !== null) {
-          await clearSeparationCheckpoint(projectId);
+          await clearSeparationCheckpoint(projectId, modelInfo.id);
         }
       } catch (cpErr) {
         console.warn('Could not load HT-Demucs checkpoint:', cpErr);
@@ -935,7 +935,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
 
     if (projectId && !resumeFromCheckpoint) {
       try {
-        await clearSeparationCheckpoint(projectId);
+        await clearSeparationCheckpoint(projectId, modelInfo.id);
       } catch {
         // Ignore checkpoint clear errors
       }
@@ -1116,7 +1116,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
         const completedSet = new Set<number>();
         if (projectId && resumeFromCheckpoint) {
           try {
-            const saved = await loadSeparationCheckpoint(projectId);
+            const saved = await loadSeparationCheckpoint(projectId, modelInfo.id);
             const m = saved.meta;
             const compatible =
               m !== null &&
@@ -1139,7 +1139,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
               }
             } else if (m !== null) {
               // Stale or different-model/quality checkpoint; clear it cleanly
-              await clearSeparationCheckpoint(projectId);
+              await clearSeparationCheckpoint(projectId, modelInfo.id);
             }
           } catch (cpErr) {
             console.warn('Could not load separation checkpoint:', cpErr);

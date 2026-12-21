@@ -16,6 +16,15 @@ export interface SeparationCheckpointSummary {
   totalChunks: number;
 }
 
+export interface StemVersionMeta {
+  modelId: AiModelId;
+  separationQuality: SeparationQuality;
+  stemsSwapped: boolean;
+  storageBytes: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface ProjectRecord {
   id: string;
   name: string;
@@ -36,15 +45,22 @@ export interface ProjectRecord {
   aiModelId: AiModelId | null;
   separationQuality?: SeparationQuality | null;
   stemsSwapped: boolean;
+  /** Per-model saved stems metadata (multi-version stem library per project) */
+  stemVersions?: Partial<Record<AiModelId, StemVersionMeta>>;
+  /** Which saved stem version is currently active (null = Original Only) */
+  activeStemModelId?: AiModelId | null;
   settings?: ProjectSettingsOverrides;
+  /** Latest active/paused checkpoint summary (kept synced for Home library badge) */
   separationCheckpoint?: SeparationCheckpointSummary | null;
+  /** Per-model saved resumable checkpoints */
+  separationCheckpoints?: Partial<Record<AiModelId, SeparationCheckpointSummary>>;
   storageBytes: number;
   createdAt: number;
   updatedAt: number;
 }
 
 export interface SeparationCheckpointMeta {
-  key: string; // "meta:" + projectId
+  key: string; // "meta:" + projectId + ":" + modelId (or legacy "meta:" + projectId)
   projectId: string;
   kind: 'meta';
   modelId: AiModelId;
@@ -60,8 +76,9 @@ export interface SeparationCheckpointMeta {
 }
 
 export interface SeparationCheckpointChunk {
-  key: string; // "chunk:" + projectId + ":" + chunkIndex
+  key: string; // "chunk:" + projectId + ":" + modelId + ":" + chunkIndex (or legacy)
   projectId: string;
+  modelId?: AiModelId;
   kind: 'chunk';
   chunkIndex: number;
   scale: number;
@@ -97,6 +114,7 @@ export interface LoadedProjectAudio {
   originalBuffer: AudioBuffer | null;
   instrumentalBuffer: AudioBuffer | null;
   vocalsBuffer: AudioBuffer | null;
+  activeStemModelId: AiModelId | null;
 }
 
 export interface LibraryStorageStats {
@@ -224,6 +242,63 @@ function instrumentalBlobKey(projectId: string): string {
 
 function vocalsBlobKey(projectId: string): string {
   return `${projectId}:vocals`;
+}
+
+function stemInstrumentalBlobKey(projectId: string, modelId: AiModelId): string {
+  return `${projectId}:stem:${modelId}:instrumental`;
+}
+
+function stemVocalsBlobKey(projectId: string, modelId: AiModelId): string {
+  return `${projectId}:stem:${modelId}:vocals`;
+}
+
+export function getProjectStemVersions(
+  project: ProjectRecord | null | undefined
+): Partial<Record<AiModelId, StemVersionMeta>> {
+  if (!project) return {};
+  if (project.stemVersions && Object.keys(project.stemVersions).length > 0) {
+    return project.stemVersions;
+  }
+  // Backwards-compatible fallback for projects saved before multi-version stems
+  if (project.hasSeparatedStems) {
+    const legacyModel: AiModelId = project.aiModelId ?? 'UVR_MDXNET_KARA_2';
+    return {
+      [legacyModel]: {
+        modelId: legacyModel,
+        separationQuality: project.separationQuality ?? 'balanced',
+        stemsSwapped: project.stemsSwapped,
+        storageBytes: Math.max(0, project.storageBytes || 0),
+        createdAt: project.createdAt,
+        updatedAt: project.updatedAt,
+      },
+    };
+  }
+  return {};
+}
+
+export function getProjectActiveStemModelId(
+  project: ProjectRecord | null | undefined
+): AiModelId | null {
+  if (!project) return null;
+  if (project.activeStemModelId !== undefined) {
+    return project.activeStemModelId;
+  }
+  return project.hasSeparatedStems ? (project.aiModelId ?? 'UVR_MDXNET_KARA_2') : null;
+}
+
+export function getProjectCheckpoints(
+  project: ProjectRecord | null | undefined
+): Partial<Record<AiModelId, SeparationCheckpointSummary>> {
+  if (!project) return {};
+  if (project.separationCheckpoints && Object.keys(project.separationCheckpoints).length > 0) {
+    return project.separationCheckpoints;
+  }
+  if (project.separationCheckpoint && project.separationCheckpoint.totalChunks > 0) {
+    return {
+      [project.separationCheckpoint.modelId]: project.separationCheckpoint,
+    };
+  }
+  return {};
 }
 
 /**
@@ -479,23 +554,30 @@ export async function saveProjectStems(params: {
   vocals: AudioBuffer;
   aiModelId: AiModelId | null;
   separationQuality?: SeparationQuality | null;
-  vocalLevel: number;
+  vocalLevel?: number;
   stemsSwapped?: boolean;
+  /** Whether to immediately switch the project's active listening stems to this version (default true) */
+  activate?: boolean;
 }): Promise<ProjectRecord | null> {
   void requestPersistentStorage();
+
+  const modelId: AiModelId = params.aiModelId ?? 'UVR_MDXNET_KARA_2';
+  const quality: SeparationQuality = params.separationQuality ?? 'balanced';
+  const activate = params.activate ?? true;
 
   // Prepare lossless 32-bit float Blobs outside the IndexedDB transaction (critical for iOS Safari)
   const instEncoded = audioBufferToFloat32Blob(params.instrumental);
   const vocEncoded = audioBufferToFloat32Blob(params.vocals);
+  const versionBytes = instEncoded.blob.size + vocEncoded.blob.size;
 
   const instRecord: PcmBlobRecord = {
-    key: instrumentalBlobKey(params.projectId),
+    key: stemInstrumentalBlobKey(params.projectId, modelId),
     projectId: params.projectId,
     kind: 'f32',
     ...instEncoded,
   };
   const vocRecord: PcmBlobRecord = {
-    key: vocalsBlobKey(params.projectId),
+    key: stemVocalsBlobKey(params.projectId, modelId),
     projectId: params.projectId,
     kind: 'f32',
     ...vocEncoded,
@@ -509,67 +591,139 @@ export async function saveProjectStems(params: {
   const existing = (await reqToPromise(projectStore.get(params.projectId))) as ProjectRecord | undefined;
   if (!existing) return null;
 
-  const origRec = (await reqToPromise(blobStore.get(originalBlobKey(params.projectId)))) as
-    | OriginalBlobRecord
-    | undefined;
-  const origSize = origRec?.blob.size ?? 0;
+  const existingBlobs = (await reqToPromise(
+    blobStore.index('by_project').getAll(params.projectId)
+  )) as AudioBlobRecord[];
+
+  const now = Date.now();
+  const nextVersions: Partial<Record<AiModelId, StemVersionMeta>> = {
+    ...(existing.stemVersions ?? {}),
+  };
+
+  // Preserve any legacy pre-multi-stem version under its recorded modelId so nothing is lost
+  if (existing.hasSeparatedStems && Object.keys(nextVersions).length === 0) {
+    const legacyModel: AiModelId = existing.aiModelId ?? 'UVR_MDXNET_KARA_2';
+    const legInst = existingBlobs.find((b) => b.key === instrumentalBlobKey(params.projectId));
+    const legVoc = existingBlobs.find((b) => b.key === vocalsBlobKey(params.projectId));
+    if (legInst && legVoc) {
+      nextVersions[legacyModel] = {
+        modelId: legacyModel,
+        separationQuality: existing.separationQuality ?? 'balanced',
+        stemsSwapped: existing.stemsSwapped,
+        storageBytes: legInst.blob.size + legVoc.blob.size,
+        createdAt: existing.createdAt,
+        updatedAt: existing.updatedAt,
+      };
+    }
+  }
+
+  // If overwriting the legacy model with per-model keys, delete obsolete legacy blob keys
+  if (existing.aiModelId === modelId) {
+    const legInstKey = instrumentalBlobKey(params.projectId);
+    const legVocKey = vocalsBlobKey(params.projectId);
+    if (existingBlobs.some((b) => b.key === legInstKey)) blobStore.delete(legInstKey);
+    if (existingBlobs.some((b) => b.key === legVocKey)) blobStore.delete(legVocKey);
+  }
 
   blobStore.put(instRecord);
   blobStore.put(vocRecord);
 
-  const nextModelId = params.aiModelId ?? existing.aiModelId;
-  const nextQuality = params.separationQuality ?? existing.separationQuality ?? null;
-  const mergedSettings: ProjectSettingsOverrides | undefined =
-    existing.settings || nextModelId || nextQuality
-      ? {
-          ...(existing.settings ?? {}),
-          ...(nextModelId ? { aiModel: nextModelId } : {}),
-          ...(nextQuality ? { separationQuality: nextQuality } : {}),
-        }
-      : undefined;
+  const prevMeta = nextVersions[modelId];
+  nextVersions[modelId] = {
+    modelId,
+    separationQuality: quality,
+    stemsSwapped: params.stemsSwapped ?? false,
+    storageBytes: versionBytes,
+    createdAt: prevMeta?.createdAt ?? now,
+    updatedAt: now,
+  };
+
+  // Recompute total project storage accurately from current blobs
+  const blobSizes = new Map<string, number>();
+  for (const b of existingBlobs) {
+    if (
+      existing.aiModelId === modelId &&
+      (b.key === instrumentalBlobKey(params.projectId) || b.key === vocalsBlobKey(params.projectId))
+    ) {
+      continue;
+    }
+    blobSizes.set(b.key, b.blob.size);
+  }
+  blobSizes.set(instRecord.key, instRecord.blob.size);
+  blobSizes.set(vocRecord.key, vocRecord.blob.size);
+  let totalStorageBytes = 0;
+  for (const sz of blobSizes.values()) totalStorageBytes += sz;
+
+  const prevActive = getProjectActiveStemModelId(existing);
+  const nextActive: AiModelId = activate || !prevActive ? modelId : prevActive;
+  const activeMeta = nextVersions[nextActive] ?? nextVersions[modelId]!;
+
+  // Remove only this model's checkpoint summary (keep any other paused models intact)
+  const nextCheckpoints = { ...getProjectCheckpoints(existing) };
+  delete nextCheckpoints[modelId];
+  const remainingCpList = Object.values(nextCheckpoints).filter(
+    (c): c is SeparationCheckpointSummary => Boolean(c && c.totalChunks > 0)
+  );
+
+  const mergedSettings: ProjectSettingsOverrides | undefined = activate
+    ? {
+        ...(existing.settings ?? {}),
+        aiModel: activeMeta.modelId,
+        separationQuality: activeMeta.separationQuality,
+      }
+    : existing.settings;
 
   const updated: ProjectRecord = {
     ...existing,
     hasSeparatedStems: true,
-    aiModelId: nextModelId,
-    separationQuality: nextQuality,
+    stemVersions: nextVersions,
+    activeStemModelId: nextActive,
+    aiModelId: activeMeta.modelId,
+    separationQuality: activeMeta.separationQuality,
     settings: mergedSettings,
-    vocalLevel: params.vocalLevel,
-    stemsSwapped: params.stemsSwapped ?? existing.stemsSwapped,
-    separationCheckpoint: null,
-    storageBytes: origSize + instRecord.blob.size + vocRecord.blob.size,
-    updatedAt: Date.now(),
+    vocalLevel: params.vocalLevel !== undefined ? params.vocalLevel : existing.vocalLevel,
+    stemsSwapped: activeMeta.stemsSwapped,
+    separationCheckpoints: remainingCpList.length > 0 ? nextCheckpoints : undefined,
+    separationCheckpoint: remainingCpList[0] ?? null,
+    storageBytes: totalStorageBytes,
+    updatedAt: now,
   };
   projectStore.put(updated);
   await txDone(tx);
   return updated;
 }
 
-export async function loadProjectAudio(
+export async function loadProjectStemBuffers(
   projectId: string,
-  audioCtx: AudioContext
-): Promise<LoadedProjectAudio> {
+  modelId: AiModelId
+): Promise<{ instrumentalBuffer: AudioBuffer; vocalsBuffer: AudioBuffer } | null> {
   const db = await openDb();
-  const tx = db.transaction(STORE_BLOBS, 'readonly');
+  const tx = db.transaction([STORE_PROJECTS, STORE_BLOBS], 'readonly');
+  const projectStore = tx.objectStore(STORE_PROJECTS);
   const blobStore = tx.objectStore(STORE_BLOBS);
 
-  const [origRec, instRec, vocRec] = (await Promise.all([
-    reqToPromise(blobStore.get(originalBlobKey(projectId))),
-    reqToPromise(blobStore.get(instrumentalBlobKey(projectId))),
-    reqToPromise(blobStore.get(vocalsBlobKey(projectId))),
-  ])) as [
-    OriginalBlobRecord | undefined,
-    AudioBlobRecord | undefined,
-    AudioBlobRecord | undefined,
-  ];
+  const [project, perInst, perVoc] = (await Promise.all([
+    reqToPromise(projectStore.get(projectId)),
+    reqToPromise(blobStore.get(stemInstrumentalBlobKey(projectId, modelId))),
+    reqToPromise(blobStore.get(stemVocalsBlobKey(projectId, modelId))),
+  ])) as [ProjectRecord | undefined, AudioBlobRecord | undefined, AudioBlobRecord | undefined];
 
-  if (!origRec) {
-    throw new Error('Saved audio file is missing from device storage.');
+  let instRec = perInst;
+  let vocRec = perVoc;
+
+  // Transparent fallback to legacy single-stem keys if this model was saved before multi-stem
+  if ((!instRec || !vocRec) && project && project.hasSeparatedStems) {
+    const legacyId = project.aiModelId ?? 'UVR_MDXNET_KARA_2';
+    const hasPerModelEntry = Boolean(project.stemVersions?.[modelId]);
+    if (legacyId === modelId || hasPerModelEntry) {
+      const [legInst, legVoc] = (await Promise.all([
+        reqToPromise(blobStore.get(instrumentalBlobKey(projectId))),
+        reqToPromise(blobStore.get(vocalsBlobKey(projectId))),
+      ])) as [AudioBlobRecord | undefined, AudioBlobRecord | undefined];
+      if (!instRec) instRec = legInst;
+      if (!vocRec) vocRec = legVoc;
+    }
   }
-
-  const originalFile = new File([origRec.blob], origRec.fileName, {
-    type: origRec.mimeType || origRec.blob.type || 'audio/mpeg',
-  });
 
   if (
     instRec &&
@@ -581,15 +735,170 @@ export async function loadProjectAudio(
       pcmRecordToAudioBuffer(instRec),
       pcmRecordToAudioBuffer(vocRec),
     ]);
-    return {
-      originalFile,
-      originalBuffer: null,
-      instrumentalBuffer,
-      vocalsBuffer,
-    };
+    return { instrumentalBuffer, vocalsBuffer };
   }
 
-  // Not yet separated: decode the saved original file
+  return null;
+}
+
+export async function loadProjectOriginalBuffer(
+  projectId: string,
+  audioCtx: AudioContext
+): Promise<AudioBuffer> {
+  const db = await openDb();
+  const tx = db.transaction(STORE_BLOBS, 'readonly');
+  const origRec = (await reqToPromise(
+    tx.objectStore(STORE_BLOBS).get(originalBlobKey(projectId))
+  )) as OriginalBlobRecord | undefined;
+
+  if (!origRec) {
+    throw new Error('Saved audio file is missing from device storage.');
+  }
+
+  const arrayBuf = await origRec.blob.arrayBuffer();
+  return audioCtx.decodeAudioData(arrayBuf);
+}
+
+export async function setProjectActiveStem(
+  projectId: string,
+  modelId: AiModelId | null
+): Promise<ProjectRecord | null> {
+  const db = await openDb();
+  const tx = db.transaction(STORE_PROJECTS, 'readwrite');
+  const projectStore = tx.objectStore(STORE_PROJECTS);
+  const existing = (await reqToPromise(projectStore.get(projectId))) as ProjectRecord | undefined;
+  if (!existing) return null;
+
+  const versions = getProjectStemVersions(existing);
+  const chosenMeta = modelId ? versions[modelId] ?? null : null;
+
+  const updated: ProjectRecord = {
+    ...existing,
+    activeStemModelId: chosenMeta ? chosenMeta.modelId : null,
+    aiModelId: chosenMeta ? chosenMeta.modelId : existing.aiModelId,
+    separationQuality: chosenMeta ? chosenMeta.separationQuality : existing.separationQuality,
+    stemsSwapped: chosenMeta ? chosenMeta.stemsSwapped : false,
+    updatedAt: Date.now(),
+  };
+  projectStore.put(updated);
+  await txDone(tx);
+  return updated;
+}
+
+export async function deleteProjectStemVersion(
+  projectId: string,
+  modelId: AiModelId
+): Promise<ProjectRecord | null> {
+  const db = await openDb();
+  const tx = db.transaction([STORE_PROJECTS, STORE_BLOBS], 'readwrite');
+  const projectStore = tx.objectStore(STORE_PROJECTS);
+  const blobStore = tx.objectStore(STORE_BLOBS);
+
+  const existing = (await reqToPromise(projectStore.get(projectId))) as ProjectRecord | undefined;
+  if (!existing) return null;
+
+  const existingBlobs = (await reqToPromise(
+    blobStore.index('by_project').getAll(projectId)
+  )) as AudioBlobRecord[];
+
+  const keysToDelete = new Set<string>([
+    stemInstrumentalBlobKey(projectId, modelId),
+    stemVocalsBlobKey(projectId, modelId),
+  ]);
+
+  // Also remove legacy keys if they belong to this deleted model
+  const legacyModel = existing.aiModelId ?? 'UVR_MDXNET_KARA_2';
+  const hasExplicitPerModelBlobs = existingBlobs.some(
+    (b) => b.key === stemInstrumentalBlobKey(projectId, modelId)
+  );
+  if (!hasExplicitPerModelBlobs && legacyModel === modelId) {
+    keysToDelete.add(instrumentalBlobKey(projectId));
+    keysToDelete.add(vocalsBlobKey(projectId));
+  }
+
+  for (const key of keysToDelete) {
+    blobStore.delete(key);
+  }
+
+  const nextVersions: Partial<Record<AiModelId, StemVersionMeta>> = {
+    ...getProjectStemVersions(existing),
+  };
+  delete nextVersions[modelId];
+
+  const remaining = Object.values(nextVersions)
+    .filter((v): v is StemVersionMeta => Boolean(v))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+
+  const prevActive = getProjectActiveStemModelId(existing);
+  let nextActive: AiModelId | null = prevActive;
+  if (prevActive === modelId) {
+    nextActive = remaining[0]?.modelId ?? null;
+  }
+  const activeMeta = nextActive ? nextVersions[nextActive] ?? null : null;
+
+  let totalStorageBytes = 0;
+  for (const b of existingBlobs) {
+    if (!keysToDelete.has(b.key)) {
+      totalStorageBytes += b.blob.size;
+    }
+  }
+
+  const updated: ProjectRecord = {
+    ...existing,
+    hasSeparatedStems: remaining.length > 0,
+    stemVersions: remaining.length > 0 ? nextVersions : {},
+    activeStemModelId: nextActive,
+    aiModelId: activeMeta ? activeMeta.modelId : remaining[0]?.modelId ?? null,
+    separationQuality: activeMeta
+      ? activeMeta.separationQuality
+      : remaining[0]?.separationQuality ?? null,
+    stemsSwapped: activeMeta ? activeMeta.stemsSwapped : false,
+    storageBytes: totalStorageBytes,
+    updatedAt: Date.now(),
+  };
+
+  projectStore.put(updated);
+  await txDone(tx);
+  return updated;
+}
+
+export async function loadProjectAudio(
+  projectId: string,
+  audioCtx: AudioContext
+): Promise<LoadedProjectAudio> {
+  const db = await openDb();
+  const tx = db.transaction([STORE_PROJECTS, STORE_BLOBS], 'readonly');
+  const projectStore = tx.objectStore(STORE_PROJECTS);
+  const blobStore = tx.objectStore(STORE_BLOBS);
+
+  const [project, origRec] = (await Promise.all([
+    reqToPromise(projectStore.get(projectId)),
+    reqToPromise(blobStore.get(originalBlobKey(projectId))),
+  ])) as [ProjectRecord | undefined, OriginalBlobRecord | undefined];
+
+  if (!origRec) {
+    throw new Error('Saved audio file is missing from device storage.');
+  }
+
+  const originalFile = new File([origRec.blob], origRec.fileName, {
+    type: origRec.mimeType || origRec.blob.type || 'audio/mpeg',
+  });
+
+  const activeModelId = getProjectActiveStemModelId(project);
+  if (activeModelId) {
+    const stems = await loadProjectStemBuffers(projectId, activeModelId);
+    if (stems) {
+      return {
+        originalFile,
+        originalBuffer: null,
+        instrumentalBuffer: stems.instrumentalBuffer,
+        vocalsBuffer: stems.vocalsBuffer,
+        activeStemModelId: activeModelId,
+      };
+    }
+  }
+
+  // Not yet separated or viewing Original Only: decode the saved original file
   const arrayBuf = await origRec.blob.arrayBuffer();
   const originalBuffer = await audioCtx.decodeAudioData(arrayBuf);
   return {
@@ -597,6 +906,7 @@ export async function loadProjectAudio(
     originalBuffer,
     instrumentalBuffer: null,
     vocalsBuffer: null,
+    activeStemModelId: null,
   };
 }
 
@@ -608,9 +918,11 @@ export async function deleteProject(id: string): Promise<void> {
   const cpStore = tx.objectStore(STORE_CHECKPOINTS);
 
   projectStore.delete(id);
-  blobStore.delete(originalBlobKey(id));
-  blobStore.delete(instrumentalBlobKey(id));
-  blobStore.delete(vocalsBlobKey(id));
+
+  const blobKeys = (await reqToPromise(blobStore.index('by_project').getAllKeys(id))) as IDBValidKey[];
+  for (const key of blobKeys) {
+    blobStore.delete(key);
+  }
 
   const cpKeys = (await reqToPromise(cpStore.index('by_project').getAllKeys(id))) as IDBValidKey[];
   for (const key of cpKeys) {
@@ -620,14 +932,18 @@ export async function deleteProject(id: string): Promise<void> {
   await txDone(tx);
 }
 
-// ---------------- Resumable Separation Checkpoints ----------------
+// ---------------- Resumable Separation Checkpoints (Per-Model) ----------------
 
-function checkpointMetaKey(projectId: string): string {
+function legacyCheckpointMetaKey(projectId: string): string {
   return `meta:${projectId}`;
 }
 
-function checkpointChunkKey(projectId: string, chunkIndex: number): string {
-  return `chunk:${projectId}:${chunkIndex}`;
+function checkpointMetaKey(projectId: string, modelId: AiModelId): string {
+  return `meta:${projectId}:${modelId}`;
+}
+
+function checkpointChunkKey(projectId: string, modelId: AiModelId, chunkIndex: number): string {
+  return `chunk:${projectId}:${modelId}:${chunkIndex}`;
 }
 
 function encodeFloat32ChunkToBlob(data: Float32Array): {
@@ -664,7 +980,10 @@ export async function decodeCheckpointChunkBlob(
   return out;
 }
 
-export async function loadSeparationCheckpoint(projectId: string): Promise<{
+export async function loadSeparationCheckpoint(
+  projectId: string,
+  modelId?: AiModelId
+): Promise<{
   meta: SeparationCheckpointMeta | null;
   chunks: Map<number, SeparationCheckpointChunk>;
 }> {
@@ -674,15 +993,52 @@ export async function loadSeparationCheckpoint(projectId: string): Promise<{
     tx.objectStore(STORE_CHECKPOINTS).index('by_project').getAll(projectId)
   )) as CheckpointRecord[];
 
+  const perModelMetaKey = modelId ? checkpointMetaKey(projectId, modelId) : null;
+  const legacyMetaKey = legacyCheckpointMetaKey(projectId);
+
   let meta: SeparationCheckpointMeta | null = null;
+  let usingLegacy = false;
+
+  if (perModelMetaKey) {
+    const exact = records.find((r): r is SeparationCheckpointMeta => r.kind === 'meta' && r.key === perModelMetaKey);
+    if (exact) {
+      meta = exact;
+    } else {
+      const legacy = records.find(
+        (r): r is SeparationCheckpointMeta =>
+          r.kind === 'meta' && r.key === legacyMetaKey && r.modelId === modelId
+      );
+      if (legacy) {
+        meta = legacy;
+        usingLegacy = true;
+      }
+    }
+  } else {
+    const metas = records
+      .filter((r): r is SeparationCheckpointMeta => r.kind === 'meta')
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    meta = metas[0] ?? null;
+    usingLegacy = Boolean(meta && meta.key === legacyMetaKey);
+  }
+
   const chunks = new Map<number, SeparationCheckpointChunk>();
-  for (const rec of records) {
-    if (rec.kind === 'meta') {
-      meta = rec;
-    } else if (rec.kind === 'chunk') {
-      chunks.set(rec.chunkIndex, rec);
+  if (meta) {
+    const chunkPrefix = usingLegacy
+      ? `chunk:${projectId}:`
+      : `chunk:${projectId}:${meta.modelId}:`;
+    for (const rec of records) {
+      if (rec.kind !== 'chunk') continue;
+      if (usingLegacy) {
+        // Legacy keys have format "chunk:<projectId>:<index>" (exactly 3 colon segments)
+        if (rec.key.startsWith(chunkPrefix) && !rec.modelId && rec.key.slice(chunkPrefix.length).indexOf(':') === -1) {
+          chunks.set(rec.chunkIndex, rec);
+        }
+      } else if (rec.key.startsWith(chunkPrefix)) {
+        chunks.set(rec.chunkIndex, rec);
+      }
     }
   }
+
   return { meta, chunks };
 }
 
@@ -716,7 +1072,7 @@ export async function initSeparationCheckpoint(params: {
   void requestPersistentStorage();
   const now = Date.now();
   const metaRec: SeparationCheckpointMeta = {
-    key: checkpointMetaKey(params.projectId),
+    key: checkpointMetaKey(params.projectId, params.modelId),
     projectId: params.projectId,
     kind: 'meta',
     modelId: params.modelId,
@@ -731,6 +1087,13 @@ export async function initSeparationCheckpoint(params: {
     updatedAt: now,
   };
 
+  const summary: SeparationCheckpointSummary = {
+    modelId: params.modelId,
+    separationQuality: params.separationQuality,
+    completedChunks: 0,
+    totalChunks: params.totalChunks,
+  };
+
   const db = await openDb();
   const tx = db.transaction([STORE_CHECKPOINTS, STORE_PROJECTS], 'readwrite');
   const cpStore = tx.objectStore(STORE_CHECKPOINTS);
@@ -739,14 +1102,11 @@ export async function initSeparationCheckpoint(params: {
   cpStore.put(metaRec);
   const proj = (await reqToPromise(projectStore.get(params.projectId))) as ProjectRecord | undefined;
   if (proj) {
+    const nextMap = { ...getProjectCheckpoints(proj), [params.modelId]: summary };
     projectStore.put({
       ...proj,
-      separationCheckpoint: {
-        modelId: params.modelId,
-        separationQuality: params.separationQuality,
-        completedChunks: 0,
-        totalChunks: params.totalChunks,
-      },
+      separationCheckpoint: summary,
+      separationCheckpoints: nextMap,
       updatedAt: now,
     });
   }
@@ -773,7 +1133,7 @@ export async function saveSeparationCheckpointChunk(params: {
   const now = Date.now();
 
   const metaRec: SeparationCheckpointMeta = {
-    key: checkpointMetaKey(params.projectId),
+    key: checkpointMetaKey(params.projectId, params.modelId),
     projectId: params.projectId,
     kind: 'meta',
     modelId: params.modelId,
@@ -789,13 +1149,21 @@ export async function saveSeparationCheckpointChunk(params: {
   };
 
   const chunkRec: SeparationCheckpointChunk = {
-    key: checkpointChunkKey(params.projectId, params.chunkIndex),
+    key: checkpointChunkKey(params.projectId, params.modelId, params.chunkIndex),
     projectId: params.projectId,
+    modelId: params.modelId,
     kind: 'chunk',
     chunkIndex: params.chunkIndex,
     scale,
     encoding,
     blob,
+  };
+
+  const summary: SeparationCheckpointSummary = {
+    modelId: params.modelId,
+    separationQuality: params.separationQuality,
+    completedChunks: params.completedChunks,
+    totalChunks: params.totalChunks,
   };
 
   const db = await openDb();
@@ -808,14 +1176,11 @@ export async function saveSeparationCheckpointChunk(params: {
 
   const proj = (await reqToPromise(projectStore.get(params.projectId))) as ProjectRecord | undefined;
   if (proj) {
+    const nextMap = { ...getProjectCheckpoints(proj), [params.modelId]: summary };
     projectStore.put({
       ...proj,
-      separationCheckpoint: {
-        modelId: params.modelId,
-        separationQuality: params.separationQuality,
-        completedChunks: params.completedChunks,
-        totalChunks: params.totalChunks,
-      },
+      separationCheckpoint: summary,
+      separationCheckpoints: nextMap,
       updatedAt: now,
     });
   }
@@ -823,24 +1188,72 @@ export async function saveSeparationCheckpointChunk(params: {
   await txDone(tx);
 }
 
-export async function clearSeparationCheckpoint(projectId: string): Promise<void> {
+export async function clearSeparationCheckpoint(
+  projectId: string,
+  modelId?: AiModelId
+): Promise<void> {
   const db = await openDb();
   const tx = db.transaction([STORE_CHECKPOINTS, STORE_PROJECTS], 'readwrite');
   const cpStore = tx.objectStore(STORE_CHECKPOINTS);
   const projectStore = tx.objectStore(STORE_PROJECTS);
 
-  const keys = (await reqToPromise(cpStore.index('by_project').getAllKeys(projectId))) as IDBValidKey[];
-  for (const key of keys) {
-    cpStore.delete(key);
+  const records = (await reqToPromise(
+    cpStore.index('by_project').getAll(projectId)
+  )) as CheckpointRecord[];
+
+  if (!modelId) {
+    for (const rec of records) {
+      cpStore.delete(rec.key);
+    }
+  } else {
+    const metaKey = checkpointMetaKey(projectId, modelId);
+    const chunkPrefix = `chunk:${projectId}:${modelId}:`;
+    const legacyMeta = records.find(
+      (r): r is SeparationCheckpointMeta =>
+        r.kind === 'meta' && r.key === legacyCheckpointMetaKey(projectId) && r.modelId === modelId
+    );
+    const legacyChunkPrefix = `chunk:${projectId}:`;
+
+    for (const rec of records) {
+      if (rec.key === metaKey || rec.key.startsWith(chunkPrefix)) {
+        cpStore.delete(rec.key);
+      } else if (
+        legacyMeta &&
+        (rec.key === legacyMeta.key ||
+          (rec.kind === 'chunk' &&
+            !rec.modelId &&
+            rec.key.startsWith(legacyChunkPrefix) &&
+            rec.key.slice(legacyChunkPrefix.length).indexOf(':') === -1))
+      ) {
+        cpStore.delete(rec.key);
+      }
+    }
   }
 
   const proj = (await reqToPromise(projectStore.get(projectId))) as ProjectRecord | undefined;
-  if (proj && proj.separationCheckpoint) {
-    projectStore.put({
-      ...proj,
-      separationCheckpoint: null,
-      updatedAt: Date.now(),
-    });
+  if (proj) {
+    if (!modelId) {
+      if (proj.separationCheckpoint || proj.separationCheckpoints) {
+        projectStore.put({
+          ...proj,
+          separationCheckpoint: null,
+          separationCheckpoints: undefined,
+          updatedAt: Date.now(),
+        });
+      }
+    } else {
+      const nextMap = { ...getProjectCheckpoints(proj) };
+      delete nextMap[modelId];
+      const remaining = Object.values(nextMap).filter(
+        (c): c is SeparationCheckpointSummary => Boolean(c && c.totalChunks > 0)
+      );
+      projectStore.put({
+        ...proj,
+        separationCheckpoints: remaining.length > 0 ? nextMap : undefined,
+        separationCheckpoint: remaining[0] ?? null,
+        updatedAt: Date.now(),
+      });
+    }
   }
 
   await txDone(tx);

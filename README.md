@@ -12,15 +12,17 @@ A 100% browser-local web app for desktop and mobile devices — no server backen
 - **Home Library (IndexedDB — Bit-Exact 32-bit Float):** Songs, separated **32-bit IEEE Float** stems (zero quantization noise, zero peak clipping), detected musical keys, stem volumes, pitch/cents, speed, and A/B loop markers are saved locally on your device so you never have to re-run AI separation on the same track.
 - **Folders & Organization:** Create nested folders, move projects between folders, search across folders/projects/keys, and easily rename projects and folders inline. Deleting a folder safely moves its contents up to the parent folder.
 
-### 2. Resumable On-Device AI Vocal Separation
+### 2. Resumable On-Device AI Vocal Separation & Stem Manager
 - **7 On-Device AI Models (`onnxruntime-web`):** Choose from fast mobile-friendly Karaoke, high-quality UVR MDX-Net instrumental & vocal specialists (`Inst HQ 4`, `Inst HQ 3`, `Voc FT`, `Kim Vocal 2`, `MDX-Net Main`), or Meta's **HT-Demucs** Hybrid Transformer flagship. Runs via WebGPU when available or multi-threaded WASM (`SharedArrayBuffer`).
+- **Multi-Version Stem Library & Live A/B Switching:** Keep separated stems from multiple AI models on the same project in IndexedDB, switch between any saved stem version (or Original Only) live during playback without losing your playhead position, and delete individual stem versions anytime to reclaim storage.
+- **Stem Manager Tab & Batch Queue:** View all 7 AI models in a single status table showing which models have saved stems (with quality & disk size), paused checkpoints, or are not yet generated. Tick multiple models, pick your quality tier, and queue them up to run automatically in sequence while you listen or work.
 - **Bit-Exact Master Gain Reconstruction:** Restores the AI stem back to the exact original master gain domain and derives the complementary stem directly from the untouched original Float32 mix (`backing + vocals === original` bit-for-bit, with zero artificial re-normalization).
 - **Selectable Separation Quality:** Choose **Balanced (25% overlap, faster)**, **High Fidelity (50% overlap, cleaner boundaries & lower bleed)**, or **Studio Ultra (50% overlap + UVR dual-pass phase-inverted denoise for the cleanest possible stems)**.
 - **Live Progress Bar & ETA:** Shows streaming model download progress (MB & %), chunk-by-chunk separation progress, elapsed time, and remaining ETA.
-- **Background, Pause/Stop & Resumable Execution:**
-  - **Pause** anytime (from Studio or the Home background banner) to finish & save the current chunk's **32-bit float checkpoint** in IndexedDB and resume later, or **Stop** to cancel and discard partial progress (while keeping any previously saved stems intact).
-  - Navigate back to **Projects** while separation continues in the background with a live progress banner.
-  - If you close the tab or refresh mid-way (including during a **Re-run AI**), Track Studio automatically resumes where it left off with zero precision loss.
+- **Background, Pause/Stop & Per-Model Resumable Execution:**
+  - **Pause** anytime (from Studio, Stem Manager, or the Home background banner) to finish & save the current chunk's **32-bit float checkpoint** per model in IndexedDB and resume later, or **Stop** to cancel and discard partial progress (while keeping all previously saved stems intact).
+  - Navigate back to **Projects** while separation and queued models continue in the background with a live progress banner.
+  - If you close the tab or refresh mid-way, Track Studio automatically resumes where it left off with zero precision loss.
   - Uses the **Screen Wake Lock API** (where supported) to keep mobile screens awake during long runs and warns before closing the tab while a job is active.
 - **Swap Stems:** One-tap stem swap in case an unusual mix reverses backing and vocal stems.
 

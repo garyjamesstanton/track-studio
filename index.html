@@ -173,6 +173,12 @@
               Long track detected (&gt;7 min). AI vocal removal may take a bit longer or use extra memory on mobile phones.
             </div>
 
+            <div id="activeStemRow" class="active-stem-row hidden">
+              <label class="active-stem-label" for="activeStemSelect">Active Stems:</label>
+              <select id="activeStemSelect" class="active-stem-select" aria-label="Choose active AI stem version"></select>
+              <button id="openStemManagerQuickBtn" class="btn btn-ghost btn-sm" type="button">Manage Stems</button>
+            </div>
+
             <div id="aiStatusRow" class="ai-status-row">
               <div class="ai-status-text">
                 <span id="aiBadge" class="badge badge-neutral">Not separated</span>
@@ -214,6 +220,32 @@
             </div>
           </section>
 
+          <!-- Studio Workspace Tabs -->
+          <div id="studioTabsBar" class="studio-tabs" role="tablist" aria-label="Studio workspace views">
+            <button
+              id="studioTabMixer"
+              class="studio-tab active"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              aria-controls="studioMixerPanel"
+            >
+              Player &amp; Mixer
+            </button>
+            <button
+              id="studioTabStems"
+              class="studio-tab"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="stemManagerPanel"
+            >
+              <span>Stem Manager</span>
+              <span id="stemManagerCountBadge" class="studio-tab-badge">0/7</span>
+            </button>
+          </div>
+
+          <div id="studioMixerPanel" class="studio-tab-panel" role="tabpanel" aria-labelledby="studioTabMixer">
           <!-- Player Controls -->
           <section id="playerCard" class="card player-card">
           <div class="waveform-wrap">
@@ -453,6 +485,80 @@
           </button>
           <div id="exportProgressText" class="helper-text hidden"></div>
         </section>
+          </div>
+
+          <!-- Stem Manager Panel -->
+          <section
+            id="stemManagerPanel"
+            class="card stem-manager-card hidden"
+            role="tabpanel"
+            aria-labelledby="studioTabStems"
+          >
+            <div class="stem-manager-header">
+              <div>
+                <h2>AI Stem Manager</h2>
+                <p id="stemManagerSummary" class="helper-text">
+                  Keep stems from multiple AI models on this device, switch between them live, or tick models to queue them up.
+                </p>
+              </div>
+              <button id="stemListenOriginalBtn" class="btn btn-ghost btn-sm" type="button" title="Listen to the unseparated original track">
+                Original Only
+              </button>
+            </div>
+
+            <!-- Active Queue Banner (shown when items are queued) -->
+            <div id="stemQueueBar" class="stem-queue-bar hidden">
+              <div class="stem-queue-info">
+                <span id="stemQueueBadge" class="badge badge-working">Queue</span>
+                <span id="stemQueueText" class="stem-queue-text"></span>
+              </div>
+              <div class="stem-queue-actions">
+                <button id="stemResumeQueueBtn" class="btn btn-secondary btn-sm hidden" type="button">Resume Queue</button>
+                <button id="stemClearQueueBtn" class="btn btn-ghost btn-sm" type="button">Clear Queue</button>
+              </div>
+            </div>
+
+            <!-- Batch Selection & Queue Controls -->
+            <div class="stem-manager-toolbar">
+              <label class="stem-quality-picker">
+                <span>Quality for queued runs</span>
+                <select id="stemQueueQuality" aria-label="Separation quality for queued models">
+                  <option value="balanced">Balanced (25% overlap)</option>
+                  <option value="high">High Fidelity (50% overlap)</option>
+                  <option value="studio">Studio Ultra (50% + Denoise)</option>
+                </select>
+              </label>
+              <div class="stem-toolbar-buttons">
+                <button id="stemSelectMissingBtn" class="btn btn-ghost btn-sm" type="button">Select Missing</button>
+                <button id="stemClearSelectionBtn" class="btn btn-ghost btn-sm" type="button">Clear</button>
+                <button id="stemQueueSelectedBtn" class="btn btn-primary btn-sm" type="button" disabled>
+                  Queue Selected (0)
+                </button>
+              </div>
+            </div>
+
+            <!-- All AI Models Table -->
+            <div class="stem-table-wrap">
+              <table class="stem-table" aria-label="AI vocal separation models for this project">
+                <thead>
+                  <tr>
+                    <th class="stem-col-check">
+                      <input
+                        id="stemSelectAllCheckbox"
+                        type="checkbox"
+                        aria-label="Select all missing AI models"
+                        title="Select all models without saved stems"
+                      />
+                    </th>
+                    <th class="stem-col-model">AI Model</th>
+                    <th class="stem-col-status">Status</th>
+                    <th class="stem-col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="stemManagerBody"></tbody>
+              </table>
+            </div>
+          </section>
         </div>
       </main>
     </div>

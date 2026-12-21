@@ -406,6 +406,28 @@ export class TrackAudioEngine {
     }
   }
 
+  public setOriginalOnly(original: AudioBuffer): void {
+    const wasPlaying = this.isPlaying;
+    const pos = this.getCurrentTime();
+    if (wasPlaying) {
+      this.stopSourcesOnly();
+      this.isPlaying = false;
+    }
+
+    this.originalBuffer = original;
+    this.instrumentalBuffer = original;
+    this.vocalsBuffer = null;
+    this.pausedOffset = Math.min(pos, this.getDuration());
+    this.resetVocalMakeupTracking(true);
+    this.syncProcessingRouting(true);
+
+    if (wasPlaying) {
+      void this.play();
+    } else {
+      this.emitSnapshot(null);
+    }
+  }
+
   public swapStems(): boolean {
     if (!this.instrumentalBuffer || !this.vocalsBuffer) return false;
     const prevInst = this.instrumentalBuffer;
