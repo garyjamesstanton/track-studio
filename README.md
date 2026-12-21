@@ -17,9 +17,10 @@ A 100% browser-local web app for desktop and mobile devices — no server backen
 - **Bit-Exact Master Gain Reconstruction:** Restores the AI stem back to the exact original master gain domain and derives the complementary stem directly from the untouched original Float32 mix (`backing + vocals === original` bit-for-bit, with zero artificial re-normalization).
 - **Selectable Separation Quality:** Choose **Balanced (25% overlap, faster)** or **High Fidelity (50% overlap, cleaner chunk boundaries & lower bleed)**.
 - **Live Progress Bar & ETA:** Shows streaming model download progress (MB & %), chunk-by-chunk separation progress, elapsed time, and remaining ETA.
-- **Background & Resumable Execution:**
+- **Background, Pause/Stop & Resumable Execution:**
+  - **Pause** anytime (from Studio or the Home background banner) to finish & save the current chunk's **32-bit float checkpoint** in IndexedDB and resume later, or **Stop** to cancel and discard partial progress (while keeping any previously saved stems intact).
   - Navigate back to **Projects** while separation continues in the background with a live progress banner.
-  - Saves each completed chunk as a **bit-exact 32-bit float checkpoint** in IndexedDB — if you close the tab or refresh mid-way (including during a **Re-run AI**), Track Studio automatically resumes where it left off with zero precision loss.
+  - If you close the tab or refresh mid-way (including during a **Re-run AI**), Track Studio automatically resumes where it left off with zero precision loss.
   - Uses the **Screen Wake Lock API** (where supported) to keep mobile screens awake during long runs and warns before closing the tab while a job is active.
 - **Swap Stems:** One-tap stem swap in case an unusual mix reverses backing and vocal stems.
 
@@ -40,14 +41,14 @@ A 100% browser-local web app for desktop and mobile devices — no server backen
 - **Coarse & Fine Controls:** `−5%` / `+5%` coarse stepper (`50%–150%`) plus a `±1%` fine-tune slider (`−5%` to `+5%`) with live multiplier readout (e.g., `87%` / `0.87× • Slower`) and **Reset Speed**.
 - **Mobile-Friendly Real-Time Time-Stretching:** Combines `AudioBufferSourceNode.playbackRate` with inverse pitch and formant compensation on the dual `SignalsmithStretch` nodes — zero extra mobile RAM duplication, smooth live speed changes without playhead jumps, and natural vocal formants at every speed and pitch combination.
 
-### 6. Studio-Grade Offline Export & Practice Tools
+### 6. Studio-Grade Offline Export & Per-Project Settings
 - **Waveform Scrubber & A/B Looping:** Tap/drag the waveform, skip `±5s`, or set A/B loop markers (saved per project).
 - **Lossless Studio & High-Quality Export:** Renders your exact stem volumes, auto vocal leveling, pitch shift, and speed offline (6× stretcher overlap) into:
   - **WAV 24-bit PCM** (default — 144 dB studio lossless, plays natively everywhere)
   - **WAV 32-bit IEEE Float** (bit-exact lossless master with full floating-point headroom and zero peak scaling)
   - **WAV 16-bit PCM** (CD quality with **TPDF dithering**)
   - **MP3 320 kbps** (maximum CBR MP3 quality with TPDF-dithered input via `@breezystack/lamejs`)
-- **Customizable Settings:** All UI visibility toggles (Song Key, Live Pitch Meter & source, Fine-Tune Cents, Speed & Tempo, A/B Loop) and audio options (AI Model, Separation Quality, Auto-Run AI, Vocal Formant Preservation, Auto-Level Shifted Vocals, Export Format) are saved automatically in `localStorage`.
+- **Project Settings vs. Global Default Settings:** Opening **Settings** from the Home screen edits **Default Settings** applied to all new projects (`localStorage`). Opening **Settings** inside a project edits **Project Settings** saved to that specific project in IndexedDB (with a one-tap switch to Global Defaults). Changing **AI Separation Model** or **AI Separation Quality** on a project that is separating, paused, or already separated asks for confirmation first and cleanly restarts/re-runs separation if confirmed.
 
 ---
 

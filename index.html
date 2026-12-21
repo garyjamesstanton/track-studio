@@ -45,7 +45,11 @@
               <span id="bgJobBadge" class="badge badge-working">Separating 0%</span>
               <span id="bgJobTitle" class="bg-job-title">Separating…</span>
             </div>
-            <button id="bgJobViewBtn" class="btn btn-secondary btn-sm" type="button">View</button>
+            <div class="ai-buttons">
+              <button id="bgJobPauseBtn" class="btn btn-secondary btn-sm" type="button">Pause</button>
+              <button id="bgJobStopBtn" class="btn btn-ghost btn-sm" type="button">Stop</button>
+              <button id="bgJobViewBtn" class="btn btn-secondary btn-sm" type="button">View</button>
+            </div>
           </div>
           <div class="progress-meta-row" style="margin-top: 8px;">
             <span id="bgJobDetail" class="progress-detail"></span>
@@ -176,6 +180,12 @@
               </div>
               <div class="ai-buttons">
                 <button id="runAiBtn" class="btn btn-secondary btn-sm" type="button">Strip Vocals (AI)</button>
+                <button id="pauseAiBtn" class="btn btn-secondary btn-sm hidden" type="button" title="Pause separation after current chunk (keeps saved progress)">
+                  Pause
+                </button>
+                <button id="stopAiBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Stop separation and discard partial progress">
+                  Stop
+                </button>
                 <button id="restartAiBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Discard saved checkpoint and start from scratch">
                   Start Over
                 </button>
@@ -451,11 +461,19 @@
     <div id="settingsOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
       <div class="modal-sheet">
         <div class="modal-header">
-          <h2 id="settingsTitle">Settings</h2>
+          <div class="modal-title-wrap">
+            <h2 id="settingsTitle">Default Settings</h2>
+            <p id="settingsSubtitle" class="modal-subtitle">Applied automatically to new projects</p>
+          </div>
           <button id="closeSettingsBtn" class="icon-btn" type="button" aria-label="Close Settings">✕</button>
         </div>
 
         <div class="modal-body">
+          <div id="settingsScopeBar" class="settings-scope-bar global-scope">
+            <span id="settingsScopeText">Global defaults for all new projects</span>
+            <button id="settingsSwitchScopeBtn" class="btn btn-ghost btn-sm hidden" type="button">Global Defaults</button>
+          </div>
+
           <div class="settings-group">
             <h3>Pitch &amp; Display</h3>
 
@@ -537,7 +555,7 @@
               </select>
             </label>
 
-            <label class="toggle-row">
+            <label id="settingAutoSeparateRow" class="toggle-row">
               <span>
                 <strong>Auto-Run AI on Song Load</strong>
                 <small>Start vocal separation automatically when creating a new project</small>

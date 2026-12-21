@@ -1,5 +1,5 @@
 import type { KeyDetectionResult } from './pitch';
-import type { AiModelId } from './settings';
+import type { AiModelId, ProjectSettingsOverrides, SeparationQuality } from './settings';
 
 export interface FolderRecord {
   id: string;
@@ -11,6 +11,7 @@ export interface FolderRecord {
 
 export interface SeparationCheckpointSummary {
   modelId: AiModelId;
+  separationQuality?: SeparationQuality;
   completedChunks: number;
   totalChunks: number;
 }
@@ -33,7 +34,9 @@ export interface ProjectRecord {
   loopEnd: number | null;
   hasSeparatedStems: boolean;
   aiModelId: AiModelId | null;
+  separationQuality?: SeparationQuality | null;
   stemsSwapped: boolean;
+  settings?: ProjectSettingsOverrides;
   separationCheckpoint?: SeparationCheckpointSummary | null;
   storageBytes: number;
   createdAt: number;
@@ -45,6 +48,7 @@ export interface SeparationCheckpointMeta {
   projectId: string;
   kind: 'meta';
   modelId: AiModelId;
+  separationQuality?: SeparationQuality;
   totalChunks: number;
   completedChunks: number;
   chunkSize: number;
@@ -385,6 +389,7 @@ export async function createProjectFromFile(params: {
   sampleRate: number;
   numberOfChannels: number;
   detectedKey: KeyDetectionResult | null;
+  initialSettings?: ProjectSettingsOverrides;
 }): Promise<ProjectRecord> {
   void requestPersistentStorage();
   const now = Date.now();
@@ -407,7 +412,9 @@ export async function createProjectFromFile(params: {
     loopEnd: null,
     hasSeparatedStems: false,
     aiModelId: null,
+    separationQuality: null,
     stemsSwapped: false,
+    settings: params.initialSettings ? { ...params.initialSettings } : undefined,
     storageBytes: params.file.size,
     createdAt: now,
     updatedAt: now,
@@ -446,6 +453,7 @@ export async function updateProjectMeta(
       | 'loopStart'
       | 'loopEnd'
       | 'stemsSwapped'
+      | 'settings'
     >
   >
 ): Promise<ProjectRecord | null> {
@@ -470,6 +478,7 @@ export async function saveProjectStems(params: {
   instrumental: AudioBuffer;
   vocals: AudioBuffer;
   aiModelId: AiModelId | null;
+  separationQuality?: SeparationQuality | null;
   vocalLevel: number;
   stemsSwapped?: boolean;
 }): Promise<ProjectRecord | null> {
@@ -508,10 +517,23 @@ export async function saveProjectStems(params: {
   blobStore.put(instRecord);
   blobStore.put(vocRecord);
 
+  const nextModelId = params.aiModelId ?? existing.aiModelId;
+  const nextQuality = params.separationQuality ?? existing.separationQuality ?? null;
+  const mergedSettings: ProjectSettingsOverrides | undefined =
+    existing.settings || nextModelId || nextQuality
+      ? {
+          ...(existing.settings ?? {}),
+          ...(nextModelId ? { aiModel: nextModelId } : {}),
+          ...(nextQuality ? { separationQuality: nextQuality } : {}),
+        }
+      : undefined;
+
   const updated: ProjectRecord = {
     ...existing,
     hasSeparatedStems: true,
-    aiModelId: params.aiModelId ?? existing.aiModelId,
+    aiModelId: nextModelId,
+    separationQuality: nextQuality,
+    settings: mergedSettings,
     vocalLevel: params.vocalLevel,
     stemsSwapped: params.stemsSwapped ?? existing.stemsSwapped,
     separationCheckpoint: null,
@@ -683,6 +705,7 @@ export async function loadProjectOriginalFile(projectId: string): Promise<File> 
 export async function initSeparationCheckpoint(params: {
   projectId: string;
   modelId: AiModelId;
+  separationQuality?: SeparationQuality;
   totalChunks: number;
   chunkSize: number;
   stepSize: number;
@@ -697,6 +720,7 @@ export async function initSeparationCheckpoint(params: {
     projectId: params.projectId,
     kind: 'meta',
     modelId: params.modelId,
+    separationQuality: params.separationQuality,
     totalChunks: params.totalChunks,
     completedChunks: 0,
     chunkSize: params.chunkSize,
@@ -719,6 +743,7 @@ export async function initSeparationCheckpoint(params: {
       ...proj,
       separationCheckpoint: {
         modelId: params.modelId,
+        separationQuality: params.separationQuality,
         completedChunks: 0,
         totalChunks: params.totalChunks,
       },
@@ -732,6 +757,7 @@ export async function initSeparationCheckpoint(params: {
 export async function saveSeparationCheckpointChunk(params: {
   projectId: string;
   modelId: AiModelId;
+  separationQuality?: SeparationQuality;
   chunkIndex: number;
   completedChunks: number;
   totalChunks: number;
@@ -751,6 +777,7 @@ export async function saveSeparationCheckpointChunk(params: {
     projectId: params.projectId,
     kind: 'meta',
     modelId: params.modelId,
+    separationQuality: params.separationQuality,
     totalChunks: params.totalChunks,
     completedChunks: params.completedChunks,
     chunkSize: params.chunkSize,
@@ -785,6 +812,7 @@ export async function saveSeparationCheckpointChunk(params: {
       ...proj,
       separationCheckpoint: {
         modelId: params.modelId,
+        separationQuality: params.separationQuality,
         completedChunks: params.completedChunks,
         totalChunks: params.totalChunks,
       },

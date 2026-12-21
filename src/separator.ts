@@ -14,10 +14,40 @@ import {
   saveSeparationCheckpointChunk,
 } from './storage';
 
+export type SeparationAbortReason = 'pause' | 'cancel' | 'restart';
+
+export class SeparationAbortedError extends Error {
+  public readonly reason: SeparationAbortReason;
+  constructor(reason: SeparationAbortReason = 'cancel') {
+    super(
+      reason === 'pause'
+        ? 'Vocal separation paused.'
+        : reason === 'restart'
+          ? 'Restarting vocal separation with updated settings.'
+          : 'Vocal separation stopped.'
+    );
+    this.name = 'SeparationAbortedError';
+    this.reason = reason;
+  }
+}
+
+function getAbortReason(signal?: AbortSignal): SeparationAbortReason {
+  const r = signal?.reason;
+  if (r === 'pause' || r === 'cancel' || r === 'restart') return r;
+  return 'cancel';
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new SeparationAbortedError(getAbortReason(signal));
+  }
+}
+
 export interface SeparationResult {
   instrumental: AudioBuffer;
   vocals: AudioBuffer;
   modelId: AiModelId;
+  separationQuality: SeparationQuality;
 }
 
 export interface SeparationProgress {
@@ -41,6 +71,7 @@ export interface SeparateAudioOptions {
   /** When false, clears any existing partial checkpoint and starts from chunk 1. Default true. */
   resumeFromCheckpoint?: boolean;
   durationSeconds?: number;
+  signal?: AbortSignal;
   onProgress?: (progress: SeparationProgress) => void;
 }
 
@@ -132,8 +163,10 @@ async function acquireWakeLockController(): Promise<{ release: () => void; activ
 async function ensureModelCachedWithProgress(
   modelUrl: string,
   modelId: AiModelId,
-  onProgress?: (progress: SeparationProgress) => void
+  onProgress?: (progress: SeparationProgress) => void,
+  signal?: AbortSignal
 ): Promise<boolean> {
+  throwIfAborted(signal);
   if (typeof caches === 'undefined') {
     onProgress?.({
       stage: 'downloading-model',
@@ -160,7 +193,15 @@ async function ensureModelCachedWithProgress(
     detail: 'Connecting… (cached after first run)',
   });
 
-  const response = await fetch(modelUrl);
+  let response: Response;
+  try {
+    response = await fetch(modelUrl, { signal });
+  } catch (err) {
+    if (signal?.aborted) {
+      throw new SeparationAbortedError(getAbortReason(signal));
+    }
+    throw err;
+  }
   if (!response.ok) {
     throw new Error(`Failed to download AI model (${response.status} ${response.statusText})`);
   }
@@ -170,6 +211,7 @@ async function ensureModelCachedWithProgress(
 
   if (!response.body) {
     const buf = await response.arrayBuffer();
+    throwIfAborted(signal);
     try {
       await cache.put(
         modelUrl,
@@ -190,7 +232,17 @@ async function ensureModelCachedWithProgress(
   let lastReportAt = 0;
 
   while (true) {
-    const { done, value } = await reader.read();
+    throwIfAborted(signal);
+    let readRes: ReadableStreamReadResult<Uint8Array>;
+    try {
+      readRes = await reader.read();
+    } catch (err) {
+      if (signal?.aborted) {
+        throw new SeparationAbortedError(getAbortReason(signal));
+      }
+      throw err;
+    }
+    const { done, value } = readRes;
     if (done) break;
     if (value) {
       chunks.push(value as Uint8Array<ArrayBuffer>);
@@ -219,6 +271,7 @@ async function ensureModelCachedWithProgress(
     }
   }
 
+  throwIfAborted(signal);
   const blob = new Blob(chunks, { type: 'application/octet-stream' });
   try {
     await cache.put(
@@ -387,6 +440,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
     projectId = null,
     resumeFromCheckpoint = true,
     durationSeconds,
+    signal,
     onProgress,
   } = options;
 
@@ -394,6 +448,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
   const wakeLock = await acquireWakeLockController();
 
   try {
+    throwIfAborted(signal);
     const hasWebGpu = await detectWebGpuAvailable();
     const executionProviders: ('webgpu' | 'wasm')[] = hasWebGpu ? ['webgpu', 'wasm'] : ['wasm'];
     const backendLabel = hasWebGpu
@@ -411,7 +466,13 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
     }
 
     const modelDef = MODEL_REGISTRY[modelId];
-    const downloadedNow = await ensureModelCachedWithProgress(modelDef.downloadUrl, modelId, onProgress);
+    const downloadedNow = await ensureModelCachedWithProgress(
+      modelDef.downloadUrl,
+      modelId,
+      onProgress,
+      signal
+    );
+    throwIfAborted(signal);
 
     const initPercent = downloadedNow ? 16 : 4;
     const demixStartPercent = downloadedNow ? 18 : 8;
@@ -476,6 +537,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
     });
 
     await separator.loadModel();
+    throwIfAborted(signal);
 
     const sepInternal = separator as unknown as MdxInternalAccess;
     const sourceObjectUrl = URL.createObjectURL(file);
@@ -491,6 +553,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
         const compensate = sepInternal.compensate || modelDef.modelData.compensate || 1;
 
         const rawAudio = await AudioUtils.loadAudioFile(sourceObjectUrl, sampleRate);
+        throwIfAborted(signal);
         const mix = await separator.prepareMix(rawAudio);
         const origPeak = peakAmplitude(mix);
         // Track exact linear gain applied before MDX-Net so we invert it cleanly afterward
@@ -588,6 +651,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
             await initSeparationCheckpoint({
               projectId,
               modelId,
+              separationQuality,
               totalChunks,
               chunkSize,
               stepSize,
@@ -599,6 +663,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
             console.warn('Could not init separation checkpoint:', cpInitErr);
           }
         }
+        throwIfAborted(signal);
         const startFrac = initialCompleted / totalChunks;
         const startPct = Math.round(demixStartPercent + startFrac * (demixEndPercent - demixStartPercent));
 
@@ -621,6 +686,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
 
         for (const def of chunkDefs) {
           if (completedSet.has(def.index)) continue;
+          throwIfAborted(signal);
 
           chunkInput.fill(0);
           for (let ch = 0; ch < 2; ch++) {
@@ -632,16 +698,22 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
           }
 
           const chunkOut = await sepInternal.runModel(chunkInput, 1, chunkSize, false);
+          // If user stopped/restarted mid-chunk, exit immediately without saving a discarded checkpoint
+          if (signal?.aborted && getAbortReason(signal) !== 'pause') {
+            throwIfAborted(signal);
+          }
+
           overlapAddChunk(chunkOut, def.start, def.actualChunkSize);
           sessionCompleted++;
           completedTotal++;
 
-          // Save bit-exact float32 checkpoint for this chunk so closing/reloading resumes cleanly
+          // Save bit-exact float32 checkpoint for this chunk (even if Pause was clicked mid-chunk so zero work is lost!)
           if (projectId) {
             try {
               await saveSeparationCheckpointChunk({
                 projectId,
                 modelId,
+                separationQuality,
                 chunkIndex: def.index,
                 completedChunks: completedTotal,
                 totalChunks,
@@ -656,6 +728,9 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
               console.warn('Could not save chunk checkpoint:', cpSaveErr);
             }
           }
+
+          // If Pause was requested while this chunk was running, pause cleanly right after saving it
+          throwIfAborted(signal);
 
           const frac = Math.min(1, completedTotal / totalChunks);
           const pct = Math.round(demixStartPercent + frac * (demixEndPercent - demixStartPercent));
@@ -676,6 +751,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
           });
         }
 
+        throwIfAborted(signal);
         onProgress?.({
           stage: 'writing-output',
           message: 'Building lossless 32-bit float stems…',
@@ -709,7 +785,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
         const secondaryBuf = channelsToAudioBuffer(secondarySource, sampleRate);
         const { instrumental, vocals } = assignStems(primaryBuf, secondaryBuf, modelId);
 
-        return { instrumental, vocals, modelId };
+        return { instrumental, vocals, modelId, separationQuality };
       }
 
       // Fallback path if upstream library ever removes runModel
@@ -724,6 +800,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
       });
 
       const stemUrls = await separator.separate(sourceObjectUrl);
+      throwIfAborted(signal);
       if (!Array.isArray(stemUrls) || stemUrls.length < 2) {
         throw new Error('AI separator did not return two audio stems.');
       }
@@ -749,7 +826,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
       }
 
       const { instrumental, vocals } = assignStems(bufA, bufB, modelId);
-      return { instrumental, vocals, modelId };
+      return { instrumental, vocals, modelId, separationQuality };
     } finally {
       URL.revokeObjectURL(sourceObjectUrl);
     }

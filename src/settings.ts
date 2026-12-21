@@ -18,6 +18,20 @@ export interface AppSettings {
   exportFormat: ExportFormat;
 }
 
+export type ProjectSettingKey = Exclude<keyof AppSettings, 'autoSeparate'>;
+export type ProjectSettingsOverrides = Partial<Pick<AppSettings, ProjectSettingKey>>;
+
+export function resolveProjectSettings(
+  globalSettings: AppSettings,
+  overrides?: ProjectSettingsOverrides | null
+): AppSettings {
+  if (!overrides) return { ...globalSettings };
+  return {
+    ...globalSettings,
+    ...overrides,
+  };
+}
+
 export const DEFAULT_SETTINGS: AppSettings = {
   showKey: true,
   showLivePitch: true,

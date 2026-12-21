@@ -769,13 +769,51 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   padding: 16px 20px;
   border-bottom: 1px solid var(--border);
+}
+
+.modal-title-wrap {
+  min-width: 0;
 }
 
 .modal-header h2 {
   margin: 0;
   font-size: 1.15rem;
+}
+
+.modal-subtitle {
+  margin: 2px 0 0;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.settings-scope-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  font-size: 0.84rem;
+  color: #bae6fd;
+  flex-wrap: wrap;
+}
+
+.settings-scope-bar.global-scope {
+  background: rgba(148, 163, 184, 0.1);
+  border-color: var(--border);
+  color: var(--text-muted);
+}
+
+#confirmModalOverlay {
+  z-index: 120;
 }
 
 .modal-body {
