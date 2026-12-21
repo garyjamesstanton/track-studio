@@ -1,6 +1,12 @@
-import { defineConfig } from 'vite';
+import { defineConfig, defaultClientConditions } from 'vite';
 
 export default defineConfig({
+  resolve: {
+    // Use onnxruntime-web's external WASM entrypoint (ort.min.mjs) since web-audio-separation
+    // loads WASM binaries from jsDelivr CDN; avoids bundling a >25 MiB .wasm into dist/assets/
+    // which exceeds Cloudflare Pages' 25 MiB per-file asset limit.
+    conditions: [...defaultClientConditions, 'onnxruntime-web-use-extern-wasm'],
+  },
   server: {
     headers: {
       'Cross-Origin-Opener-Policy': 'same-origin',
