@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "100% local browser-based AI vocal remover and live pitch shifter for PC and mobile.",
+  "description": "100% local browser-based AI vocal remover, stem mixer, pitch shifter, and speed/tempo controller with offline project storage.",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",

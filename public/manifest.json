@@ -1,7 +1,7 @@
 {
-  "name": "Track Studio \u2014 Vocal Remover & Pitch Shifter",
+  "name": "Track Studio — Vocal Remover, Pitch & Speed Studio",
   "short_name": "Track Studio",
-  "description": "100% local AI vocal remover and live pitch shifter.",
+  "description": "100% local AI vocal remover, stem volume mixer, pitch shifter, and tempo controller with offline project storage.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0f172a",
