@@ -535,23 +535,34 @@
             <label class="select-row">
               <span>
                 <strong>AI Separation Model</strong>
-                <small>Downloaded once and cached locally on this device</small>
+                <small>Downloaded once &amp; cached locally. Progress saves after every chunk so you can pause or switch models anytime</small>
               </span>
               <select id="settingAiModel">
-                <option value="UVR_MDXNET_KARA_2">Karaoke — Keep Backing Harmonies (~50 MB, Faster)</option>
-                <option value="UVR-MDX-NET-Voc_FT">Strip All Vocals — Lead + Backing (~67 MB)</option>
-                <option value="Kim_Vocal_2">Strip All Vocals Alt — Kim Vocal 2 (~67 MB)</option>
+                <optgroup label="Fast / Mobile-Friendly">
+                  <option value="UVR_MDXNET_KARA_2">Karaoke — Keep Backing Harmonies (~50 MB, Fastest)</option>
+                </optgroup>
+                <optgroup label="High Quality — Full Vocal Removal (MDX-Net)">
+                  <option value="UVR-MDX-NET-Inst_HQ_4">Inst HQ 4 — Cleanest Backing Track (~56 MB, Fast HQ)</option>
+                  <option value="UVR-MDX-NET-Inst_HQ_3">Inst HQ 3 — Natural Instrumentals (~64 MB)</option>
+                  <option value="UVR-MDX-NET-Voc_FT">Voc FT — Strip All Vocals, Lead + Backing (~64 MB)</option>
+                  <option value="Kim_Vocal_2">Kim Vocal 2 — High-Accuracy Vocals (~64 MB)</option>
+                  <option value="UVR_MDXNET_Main">MDX-Net Main — Classic All-Rounder (~64 MB)</option>
+                </optgroup>
+                <optgroup label="Studio Flagship — Heavy / Slower on Phones (Resumable)">
+                  <option value="HTDemucs">HT-Demucs — Hybrid Transformer Studio (~172 MB, Slower)</option>
+                </optgroup>
               </select>
             </label>
 
             <label class="select-row">
               <span>
                 <strong>AI Separation Quality</strong>
-                <small>High Fidelity uses 50% chunk overlap for cleaner boundaries and lower vocal bleed (~1.5× longer)</small>
+                <small>High Fidelity uses 50% overlap; Studio Ultra adds UVR dual-pass phase-inverted denoise for cleanest stems (~3× longer)</small>
               </span>
               <select id="settingSeparationQuality">
                 <option value="balanced">Balanced — 25% Overlap (Faster)</option>
-                <option value="high">High Fidelity — 50% Overlap (Cleaner Stems)</option>
+                <option value="high">High Fidelity — 50% Overlap (Cleaner Boundaries)</option>
+                <option value="studio">Studio Ultra — 50% Overlap + Dual-Pass Denoise (Cleanest)</option>
               </select>
             </label>
 

@@ -1,11 +1,25 @@
+import * as ort from 'onnxruntime-web';
 import {
   AudioUtils,
-  createSeparator,
-  MODEL_REGISTRY,
+  MDXSeparator,
   SeparationStage,
   type SeparationProgress as LibSeparationProgress,
 } from 'web-audio-separation';
-import type { AiModelId, SeparationQuality } from './settings';
+import {
+  extractHtDemucsTrackWaveform,
+  HTDEMUCS_SAMPLE_RATE,
+  HTDEMUCS_SEGMENT_SAMPLES,
+  HTDEMUCS_SPEC_BINS,
+  HTDEMUCS_SPEC_FRAMES,
+  HTDEMUCS_VOCALS_TRACK_INDEX,
+  prepareHtDemucsInputs,
+} from './htdemucs';
+import {
+  getAiModelInfo,
+  type AiModelId,
+  type AiModelInfo,
+  type SeparationQuality,
+} from './settings';
 import {
   clearSeparationCheckpoint,
   decodeCheckpointChunkBlob,
@@ -155,42 +169,47 @@ async function acquireWakeLockController(): Promise<{ release: () => void; activ
 }
 
 /**
- * Checks whether the model is already in web-audio-separation's CacheStorage.
- * If not, downloads it with streaming byte progress and stores it in the same cache
- * so separator.loadModel() gets an immediate cache hit without re-downloading.
- * Returns true if a network download was performed, false if already cached.
+ * Checks whether the model is already in CacheStorage.
+ * If not, downloads it with streaming byte progress and stores it in CacheStorage
+ * so future runs get an immediate cache hit without re-downloading.
+ * Also returns the downloaded Blob if needed (e.g. when CacheStorage quota rejects a large model).
  */
 async function ensureModelCachedWithProgress(
-  modelUrl: string,
-  modelId: AiModelId,
+  modelInfo: AiModelInfo,
   onProgress?: (progress: SeparationProgress) => void,
-  signal?: AbortSignal
-): Promise<boolean> {
+  signal?: AbortSignal,
+  returnBlobIfUncached = false
+): Promise<{ downloadedNow: boolean; cached: boolean; blob: Blob | null }> {
   throwIfAborted(signal);
-  if (typeof caches === 'undefined') {
+  const modelUrl = modelInfo.downloadUrl;
+  const label = modelInfo.shortLabel;
+
+  let cache: Cache | null = null;
+  if (typeof caches !== 'undefined') {
+    try {
+      cache = await caches.open(MODEL_CACHE_NAME);
+      const hit = await cache.match(modelUrl);
+      if (hit) {
+        return { downloadedNow: false, cached: true, blob: null };
+      }
+    } catch {
+      cache = null;
+    }
+  } else if (!returnBlobIfUncached) {
     onProgress?.({
       stage: 'downloading-model',
-      message: `Downloading AI model (${modelId})…`,
+      message: `Downloading ${label}…`,
       percent: null,
-      detail: 'First run downloads ~50 MB model',
+      detail: `First run downloads ~${modelInfo.sizeMb} MB model`,
     });
-    return true;
-  }
-
-  let cache: Cache;
-  try {
-    cache = await caches.open(MODEL_CACHE_NAME);
-    const hit = await cache.match(modelUrl);
-    if (hit) return false;
-  } catch {
-    return false;
+    return { downloadedNow: true, cached: false, blob: null };
   }
 
   onProgress?.({
     stage: 'downloading-model',
-    message: `Downloading AI model (${modelId})…`,
+    message: `Downloading ${label}…`,
     percent: 0,
-    detail: 'Connecting… (cached after first run)',
+    detail: `Connecting… (~${modelInfo.sizeMb} MB, cached after first run)`,
   });
 
   let response: Response;
@@ -209,96 +228,95 @@ async function ensureModelCachedWithProgress(
   const contentLengthHeader = response.headers.get('content-length');
   const totalBytes = contentLengthHeader ? Number(contentLengthHeader) : 0;
 
+  let blob: Blob;
   if (!response.body) {
     const buf = await response.arrayBuffer();
     throwIfAborted(signal);
-    try {
-      await cache.put(
-        modelUrl,
-        new Response(buf, {
-          status: 200,
-          headers: { 'Content-Type': 'application/octet-stream' },
-        })
-      );
-    } catch {
-      // Ignore cache quota errors; web-audio-separation will still fall back cleanly
-    }
-    return true;
-  }
+    blob = new Blob([buf], { type: 'application/octet-stream' });
+  } else {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    let loadedBytes = 0;
+    let lastReportAt = 0;
 
-  const reader = response.body.getReader();
-  const chunks: Uint8Array<ArrayBuffer>[] = [];
-  let loadedBytes = 0;
-  let lastReportAt = 0;
-
-  while (true) {
-    throwIfAborted(signal);
-    let readRes: ReadableStreamReadResult<Uint8Array>;
-    try {
-      readRes = await reader.read();
-    } catch (err) {
-      if (signal?.aborted) {
-        throw new SeparationAbortedError(getAbortReason(signal));
+    while (true) {
+      throwIfAborted(signal);
+      let readRes: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readRes = await reader.read();
+      } catch (err) {
+        if (signal?.aborted) {
+          throw new SeparationAbortedError(getAbortReason(signal));
+        }
+        throw err;
       }
-      throw err;
-    }
-    const { done, value } = readRes;
-    if (done) break;
-    if (value) {
-      chunks.push(value as Uint8Array<ArrayBuffer>);
-      loadedBytes += value.byteLength;
+      const { done, value } = readRes;
+      if (done) break;
+      if (value) {
+        chunks.push(value as Uint8Array<ArrayBuffer>);
+        loadedBytes += value.byteLength;
 
-      const now = performance.now();
-      if (now - lastReportAt >= 120) {
-        lastReportAt = now;
-        if (totalBytes > 0) {
-          const frac = Math.min(1, loadedBytes / totalBytes);
-          onProgress?.({
-            stage: 'downloading-model',
-            message: `Downloading AI model (${modelId})…`,
-            percent: Math.round(frac * 15),
-            detail: `${formatMb(loadedBytes)} / ${formatMb(totalBytes)} (${Math.round(frac * 100)}%)`,
-          });
-        } else {
-          onProgress?.({
-            stage: 'downloading-model',
-            message: `Downloading AI model (${modelId})…`,
-            percent: null,
-            detail: `${formatMb(loadedBytes)} downloaded…`,
-          });
+        const now = performance.now();
+        if (now - lastReportAt >= 120) {
+          lastReportAt = now;
+          if (totalBytes > 0) {
+            const frac = Math.min(1, loadedBytes / totalBytes);
+            onProgress?.({
+              stage: 'downloading-model',
+              message: `Downloading ${label}…`,
+              percent: Math.round(frac * 15),
+              detail: `${formatMb(loadedBytes)} / ${formatMb(totalBytes)} (${Math.round(frac * 100)}%)`,
+            });
+          } else {
+            onProgress?.({
+              stage: 'downloading-model',
+              message: `Downloading ${label}…`,
+              percent: null,
+              detail: `${formatMb(loadedBytes)} downloaded…`,
+            });
+          }
         }
       }
     }
+
+    throwIfAborted(signal);
+    blob = new Blob(chunks, { type: 'application/octet-stream' });
   }
 
-  throwIfAborted(signal);
-  const blob = new Blob(chunks, { type: 'application/octet-stream' });
-  try {
-    await cache.put(
-      modelUrl,
-      new Response(blob, {
-        status: 200,
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'Content-Length': String(blob.size),
-        },
-      })
-    );
-  } catch {
-    // Ignore storage quota errors
+  let cached = false;
+  if (cache) {
+    try {
+      await cache.put(
+        modelUrl,
+        new Response(blob, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(blob.size),
+          },
+        })
+      );
+      cached = true;
+    } catch {
+      // Ignore storage quota errors; caller can still use returned blob
+    }
   }
 
   onProgress?.({
     stage: 'downloading-model',
     message: `AI model downloaded (${formatMb(blob.size)})`,
     percent: 15,
-    detail: 'Saved to device cache for future songs',
+    detail: cached ? 'Saved to device cache for future songs' : 'Loaded in memory for this run',
   });
 
-  return true;
+  return {
+    downloadedNow: true,
+    cached,
+    blob: returnBlobIfUncached || !cached ? blob : null,
+  };
 }
 
-// ---------------- Audio Math Helpers (matching MDXSeparator) ----------------
+// ---------------- Audio Math Helpers ----------------
 
 function peakAmplitude(channels: Float32Array[]): number {
   let max = 0;
@@ -346,6 +364,54 @@ function hannWindow(size: number): Float32Array {
     win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (size + parity - 1));
   }
   return win;
+}
+
+/**
+ * Strictly positive triangular overlap-add window matching Meta Demucs's
+ * apply_model() transition weighting (peaks at center of segment, tapers smoothly
+ * toward boundaries without ever hitting zero at sample 0 or the final sample).
+ */
+function demucsTriangularWindow(size: number): Float32Array {
+  const win = new Float32Array(size);
+  const half = Math.floor(size / 2);
+  for (let i = 0; i < half; i++) {
+    win[i] = (i + 1) / half;
+  }
+  const rem = size - half;
+  for (let i = half; i < size; i++) {
+    win[i] = (size - i) / rem;
+  }
+  return win;
+}
+
+/**
+ * Runs a single chunk through the model, optionally applying UVR dual-pass
+ * phase-inverted denoising: 0.5 * (model(x) - model(-x)).
+ * Cancels nonlinear neural artifacts/buzz while preserving true audio at unity gain.
+ */
+async function runChunkWithOptionalDenoise(
+  runSinglePass: (input: Float32Array) => Promise<Float32Array>,
+  chunkInput: Float32Array,
+  useDenoise: boolean,
+  signal?: AbortSignal
+): Promise<Float32Array> {
+  const outPos = await runSinglePass(chunkInput);
+  if (!useDenoise) return outPos;
+
+  // Respond promptly to Pause/Stop/Restart between the two passes
+  throwIfAborted(signal);
+
+  const inverted = new Float32Array(chunkInput.length);
+  for (let i = 0; i < chunkInput.length; i++) {
+    inverted[i] = -chunkInput[i];
+  }
+  const outNeg = await runSinglePass(inverted);
+
+  const denoised = new Float32Array(outPos.length);
+  for (let i = 0; i < outPos.length; i++) {
+    denoised[i] = 0.5 * (outPos[i] - outNeg[i]);
+  }
+  return denoised;
 }
 
 function channelsToAudioBuffer(channels: Float32Array[], sampleRate: number): AudioBuffer {
@@ -403,9 +469,8 @@ function assignStems(
       : { instrumental: bufB, vocals: bufA };
   }
 
-  // Fallback to model primary stem convention:
-  // UVR_MDXNET_KARA_2 primary = Instrumental; Voc_FT / Kim_Vocal_2 primary = Vocals
-  if (modelId === 'UVR_MDXNET_KARA_2') {
+  // Fallback to model primary stem convention
+  if (getAiModelInfo(modelId).primaryStem === 'Instrumental') {
     return { instrumental: bufA, vocals: bufB };
   }
   return { vocals: bufA, instrumental: bufB };
@@ -418,6 +483,7 @@ interface MdxInternalAccess {
   overlap: number;
   compensate: number;
   sampleRate: number;
+  model?: { release?: () => Promise<void> | void };
   runModel?: (
     batchData: Float32Array,
     batchSize: number,
@@ -426,10 +492,418 @@ interface MdxInternalAccess {
   ) => Promise<Float32Array>;
 }
 
+function configureOrtWasm(): void {
+  const ortVersion = ort.env.versions.web;
+  if (ortVersion) {
+    ort.env.wasm.wasmPaths = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ortVersion}/dist/`;
+  }
+  const isolated = typeof crossOriginIsolated !== 'undefined' && crossOriginIsolated;
+  if (isolated) {
+    ort.env.wasm.numThreads = Math.min(navigator.hardwareConcurrency || 1, 4);
+  }
+}
+
+async function createOrtSessionWithFallback(
+  modelBytes: Uint8Array,
+  preferWebGpu: boolean
+): Promise<{ session: ort.InferenceSession; usedWebGpu: boolean }> {
+  configureOrtWasm();
+  if (preferWebGpu) {
+    try {
+      const session = await ort.InferenceSession.create(modelBytes, {
+        executionProviders: ['webgpu', 'wasm'],
+        graphOptimizationLevel: 'basic',
+        logSeverityLevel: 3,
+      });
+      return { session, usedWebGpu: true };
+    } catch (err) {
+      console.warn('WebGPU session init failed for HT-Demucs, falling back to CPU WASM:', err);
+    }
+  }
+  const session = await ort.InferenceSession.create(modelBytes, {
+    executionProviders: ['wasm'],
+    graphOptimizationLevel: 'basic',
+    logSeverityLevel: 3,
+  });
+  return { session, usedWebGpu: false };
+}
+
 /**
- * Runs 100% local in-browser AI vocal separation using web-audio-separation (MDX-Net + ONNX Runtime Web),
- * with per-chunk IndexedDB checkpointing so long mobile runs resume cleanly if interrupted,
- * plus Screen Wake Lock to keep the device awake while processing.
+ * Resumable 100% local in-browser Hybrid Transformer Demucs (HT-Demucs) engine.
+ * Processes stereo 44.1 kHz audio in 7.8s (343,980-sample) overlapping chunks using
+ * dual waveform + complex spectrogram Transformer branches, saves a bit-exact 32-bit
+ * float checkpoint to IndexedDB after each chunk, and reconstructs
+ * instrumental = original - vocals for exact lossless stem sum parity.
+ */
+async function separateWithHtDemucs(options: {
+  file: File;
+  modelInfo: AiModelInfo;
+  separationQuality: SeparationQuality;
+  projectId: string | null;
+  resumeFromCheckpoint: boolean;
+  hasWebGpu: boolean;
+  wasmBackendLabel: string;
+  signal?: AbortSignal;
+  onProgress?: (progress: SeparationProgress) => void;
+}): Promise<SeparationResult> {
+  const {
+    file,
+    modelInfo,
+    separationQuality,
+    projectId,
+    resumeFromCheckpoint,
+    hasWebGpu,
+    wasmBackendLabel,
+    signal,
+    onProgress,
+  } = options;
+
+  const SAMPLE_RATE = HTDEMUCS_SAMPLE_RATE;
+  const SEGMENT_SAMPLES = HTDEMUCS_SEGMENT_SAMPLES; // 7.8 seconds at 44.1 kHz
+  const VOCALS_STEM_INDEX = HTDEMUCS_VOCALS_TRACK_INDEX; // [drums, bass, other, vocals]
+  const useDenoise = separationQuality === 'studio';
+  const targetOverlap = separationQuality === 'balanced' ? 0.25 : 0.5;
+
+  const { downloadedNow, blob: downloadedBlob } = await ensureModelCachedWithProgress(
+    modelInfo,
+    onProgress,
+    signal,
+    true
+  );
+  throwIfAborted(signal);
+
+  const initPercent = downloadedNow ? 16 : 4;
+  const demixStartPercent = downloadedNow ? 18 : 8;
+  const demixEndPercent = 96;
+
+  let activeBackendLabel = hasWebGpu ? 'WebGPU' : wasmBackendLabel;
+
+  onProgress?.({
+    stage: 'initializing',
+    message: `Loading ${modelInfo.shortLabel} (${activeBackendLabel})…`,
+    percent: initPercent,
+    detail: downloadedNow
+      ? `Initializing Hybrid Transformer engine (~${modelInfo.sizeMb} MB model)`
+      : 'Loading cached Hybrid Transformer model into ONNX Runtime…',
+  });
+
+  // Read model bytes from downloaded blob or CacheStorage
+  let modelBlob: Blob | null = downloadedBlob;
+  if (!modelBlob && typeof caches !== 'undefined') {
+    const cache = await caches.open(MODEL_CACHE_NAME);
+    const hit = await cache.match(modelInfo.downloadUrl);
+    if (hit) {
+      modelBlob = await hit.blob();
+    }
+  }
+  if (!modelBlob) {
+    const res = await fetch(modelInfo.downloadUrl, { signal });
+    if (!res.ok) {
+      throw new Error(`Failed to fetch ${modelInfo.shortLabel} (${res.status})`);
+    }
+    modelBlob = await res.blob();
+  }
+  throwIfAborted(signal);
+
+  let modelBytes: Uint8Array | null = new Uint8Array(await modelBlob.arrayBuffer());
+  modelBlob = null;
+  throwIfAborted(signal);
+
+  let { session, usedWebGpu } = await createOrtSessionWithFallback(modelBytes, hasWebGpu);
+  activeBackendLabel = usedWebGpu ? 'WebGPU' : wasmBackendLabel;
+  // Release JS copy of weights once ORT holds the compiled session (keep only if WebGPU might need CPU fallback on chunk 1)
+  if (!usedWebGpu) {
+    modelBytes = null;
+  }
+
+  const sourceObjectUrl = URL.createObjectURL(file);
+
+  try {
+    throwIfAborted(signal);
+    const rawAudio = await AudioUtils.loadAudioFile(sourceObjectUrl, SAMPLE_RATE);
+    throwIfAborted(signal);
+    const mix: Float32Array[] =
+      rawAudio.length >= 2 ? [rawAudio[0], rawAudio[1]] : [rawAudio[0], new Float32Array(rawAudio[0])];
+    const origSamples = mix[0].length;
+
+    const stepSize = Math.floor((1 - targetOverlap) * SEGMENT_SAMPLES);
+    const chunkDefs: Array<{ index: number; start: number; actualChunkSize: number }> = [];
+    const nChunks = Math.max(1, Math.ceil(Math.max(0, origSamples - SEGMENT_SAMPLES) / stepSize) + 1);
+    for (let i = 0; i < nChunks; i++) {
+      const start = i * stepSize;
+      if (i > 0 && start >= origSamples) break;
+      const end = Math.min(start + SEGMENT_SAMPLES, origSamples);
+      chunkDefs.push({ index: chunkDefs.length, start, actualChunkSize: end - start });
+    }
+    const totalChunks = Math.max(1, chunkDefs.length);
+
+    const accum = [new Float32Array(origSamples), new Float32Array(origSamples)];
+    const divider = new Float32Array(origSamples);
+    const win = demucsTriangularWindow(SEGMENT_SAMPLES);
+
+    const overlapAddChunk = (chunkOut: Float32Array, start: number, actualChunkSize: number) => {
+      for (let ch = 0; ch < 2; ch++) {
+        const srcOffset = ch * SEGMENT_SAMPLES;
+        const dst = accum[ch];
+        for (let i = 0; i < actualChunkSize; i++) {
+          dst[start + i] += chunkOut[srcOffset + i] * win[i];
+        }
+      }
+      for (let i = 0; i < actualChunkSize; i++) {
+        divider[start + i] += win[i];
+      }
+    };
+
+    const completedSet = new Set<number>();
+    if (projectId && resumeFromCheckpoint) {
+      try {
+        const saved = await loadSeparationCheckpoint(projectId);
+        const m = saved.meta;
+        const compatible =
+          m !== null &&
+          m.modelId === modelInfo.id &&
+          (m.separationQuality ?? 'balanced') === separationQuality &&
+          m.totalChunks === totalChunks &&
+          m.chunkSize === SEGMENT_SAMPLES &&
+          m.stepSize === stepSize &&
+          m.paddedLength === origSamples &&
+          m.originalSamples === origSamples;
+
+        if (compatible && saved.chunks.size > 0) {
+          for (const def of chunkDefs) {
+            const rec = saved.chunks.get(def.index);
+            if (rec) {
+              const decoded = await decodeCheckpointChunkBlob(rec.blob, rec.scale, rec.encoding);
+              overlapAddChunk(decoded, def.start, def.actualChunkSize);
+              completedSet.add(def.index);
+            }
+          }
+        } else if (m !== null) {
+          await clearSeparationCheckpoint(projectId);
+        }
+      } catch (cpErr) {
+        console.warn('Could not load HT-Demucs checkpoint:', cpErr);
+      }
+    }
+
+    const initialCompleted = completedSet.size;
+    if (projectId && initialCompleted === 0) {
+      try {
+        await initSeparationCheckpoint({
+          projectId,
+          modelId: modelInfo.id,
+          separationQuality,
+          totalChunks,
+          chunkSize: SEGMENT_SAMPLES,
+          stepSize,
+          paddedLength: origSamples,
+          originalSamples: origSamples,
+          trim: 0,
+        });
+      } catch (cpInitErr) {
+        console.warn('Could not init HT-Demucs checkpoint:', cpInitErr);
+      }
+    }
+    throwIfAborted(signal);
+
+    const startFrac = initialCompleted / totalChunks;
+    const startPct = Math.round(demixStartPercent + startFrac * (demixEndPercent - demixStartPercent));
+    const qualityTag = useDenoise ? ' • Dual-Pass Denoise' : '';
+
+    onProgress?.({
+      stage: 'separating',
+      message: `Separating vocals (${modelInfo.shortLabel}, ${activeBackendLabel})…`,
+      percent: startPct,
+      detail:
+        initialCompleted > 0
+          ? `Resumed at chunk ${initialCompleted} of ${totalChunks}${qualityTag} — continuing…`
+          : `Processing chunk 1 of ${totalChunks}${qualityTag} (saved after each chunk)…`,
+      completedChunks: initialCompleted,
+      totalChunks,
+    });
+
+    let sessionCompleted = 0;
+    let completedTotal = initialCompleted;
+    const sessionStartMs = performance.now();
+    const chunkInput = new Float32Array(2 * SEGMENT_SAMPLES);
+    let webGpuVerified = !usedWebGpu;
+
+    const runSingleDemucsPass = async (inputFlat: Float32Array): Promise<Float32Array> => {
+      const prepared = prepareHtDemucsInputs(inputFlat);
+      const waveformTensor = new ort.Tensor('float32', prepared.waveform, [1, 2, SEGMENT_SAMPLES]);
+      const magSpecTensor =
+        session.inputNames.length > 1
+          ? new ort.Tensor('float32', prepared.magSpec, [1, 4, HTDEMUCS_SPEC_BINS, HTDEMUCS_SPEC_FRAMES])
+          : null;
+
+      const feeds: Record<string, ort.Tensor> = {
+        [session.inputNames[0]]: waveformTensor,
+      };
+      if (magSpecTensor && session.inputNames.length > 1) {
+        feeds[session.inputNames[1]] = magSpecTensor;
+      }
+
+      let results: ort.InferenceSession.OnnxValueMapType;
+      try {
+        results = await session.run(feeds);
+      } catch (runErr) {
+        waveformTensor.dispose?.();
+        magSpecTensor?.dispose?.();
+        if (usedWebGpu && !webGpuVerified && modelBytes) {
+          console.warn('HT-Demucs WebGPU inference failed, switching to CPU WASM:', runErr);
+          await session.release?.();
+          const fallback = await createOrtSessionWithFallback(modelBytes, false);
+          session = fallback.session;
+          usedWebGpu = false;
+          webGpuVerified = true;
+          modelBytes = null;
+          activeBackendLabel = wasmBackendLabel;
+          return runSingleDemucsPass(inputFlat);
+        }
+        throw runErr;
+      }
+
+      if (usedWebGpu && !webGpuVerified) {
+        webGpuVerified = true;
+        modelBytes = null;
+      }
+
+      let timeData: Float32Array | null = null;
+      let freqData: Float32Array | null = null;
+      for (const outName of session.outputNames) {
+        const tensor = results[outName];
+        if (tensor.dims.length === 4 && tensor.dims[2] === 2) {
+          timeData = tensor.data as Float32Array;
+        } else if (tensor.dims.length === 5 && tensor.dims[2] === 4) {
+          freqData = tensor.data as Float32Array;
+        }
+      }
+
+      if (!timeData) {
+        waveformTensor.dispose?.();
+        magSpecTensor?.dispose?.();
+        for (const outName of session.outputNames) results[outName]?.dispose?.();
+        throw new Error('HT-Demucs did not return expected waveform output tensor.');
+      }
+
+      const vocalsOut = extractHtDemucsTrackWaveform(timeData, freqData, VOCALS_STEM_INDEX);
+      waveformTensor.dispose?.();
+      magSpecTensor?.dispose?.();
+      for (const outName of session.outputNames) {
+        results[outName]?.dispose?.();
+      }
+      return vocalsOut;
+    };
+
+    for (const def of chunkDefs) {
+      if (completedSet.has(def.index)) continue;
+      throwIfAborted(signal);
+
+      chunkInput.fill(0);
+      for (let ch = 0; ch < 2; ch++) {
+        chunkInput.set(mix[ch].subarray(def.start, def.start + def.actualChunkSize), ch * SEGMENT_SAMPLES);
+      }
+
+      const chunkOut = await runChunkWithOptionalDenoise(runSingleDemucsPass, chunkInput, useDenoise, signal);
+      if (signal?.aborted && getAbortReason(signal) !== 'pause') {
+        throwIfAborted(signal);
+      }
+
+      overlapAddChunk(chunkOut, def.start, def.actualChunkSize);
+      sessionCompleted++;
+      completedTotal++;
+
+      if (projectId) {
+        try {
+          await saveSeparationCheckpointChunk({
+            projectId,
+            modelId: modelInfo.id,
+            separationQuality,
+            chunkIndex: def.index,
+            completedChunks: completedTotal,
+            totalChunks,
+            chunkSize: SEGMENT_SAMPLES,
+            stepSize,
+            paddedLength: origSamples,
+            originalSamples: origSamples,
+            trim: 0,
+            chunkOutput: chunkOut,
+          });
+        } catch (cpSaveErr) {
+          console.warn('Could not save HT-Demucs chunk checkpoint:', cpSaveErr);
+        }
+      }
+
+      throwIfAborted(signal);
+
+      const frac = Math.min(1, completedTotal / totalChunks);
+      const pct = Math.round(demixStartPercent + frac * (demixEndPercent - demixStartPercent));
+      let etaStr = '';
+      if (sessionCompleted > 0 && completedTotal < totalChunks) {
+        const elapsedSec = (performance.now() - sessionStartMs) / 1000;
+        const secPerChunk = elapsedSec / sessionCompleted;
+        etaStr = ` • ${formatEta(secPerChunk * (totalChunks - completedTotal))}`;
+      }
+
+      onProgress?.({
+        stage: 'separating',
+        message: `Separating vocals (${modelInfo.shortLabel}, ${activeBackendLabel})…`,
+        percent: pct,
+        detail: `Chunk ${completedTotal} of ${totalChunks}${etaStr}`,
+        completedChunks: completedTotal,
+        totalChunks,
+      });
+    }
+
+    throwIfAborted(signal);
+    onProgress?.({
+      stage: 'writing-output',
+      message: 'Building lossless 32-bit float stems…',
+      percent: 98,
+      detail: 'Reconstructing exact master gain balance',
+    });
+
+    const vocalsChannels: Float32Array[] = [];
+    for (let ch = 0; ch < 2; ch++) {
+      const src = accum[ch];
+      const out = new Float32Array(origSamples);
+      for (let i = 0; i < origSamples; i++) {
+        out[i] = src[i] / (divider[i] + 1e-8);
+      }
+      vocalsChannels.push(out);
+    }
+
+    // Exact lossless complement so instrumental + vocals === original mix bit-for-bit
+    const instrumentalChannels = subtractStem(mix, vocalsChannels, 1.0);
+
+    onProgress?.({
+      stage: 'decoding',
+      message: 'Preparing separated stems for live playback…',
+      percent: 99,
+      detail: 'Almost ready',
+    });
+
+    return {
+      instrumental: channelsToAudioBuffer(instrumentalChannels, SAMPLE_RATE),
+      vocals: channelsToAudioBuffer(vocalsChannels, SAMPLE_RATE),
+      modelId: modelInfo.id,
+      separationQuality,
+    };
+  } finally {
+    URL.revokeObjectURL(sourceObjectUrl);
+    modelBytes = null;
+    try {
+      await session.release?.();
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+}
+
+/**
+ * Runs 100% local in-browser AI vocal separation (UVR MDX-Net & HT-Demucs FT Vocals)
+ * with per-chunk 32-bit float IndexedDB checkpointing so long mobile runs resume cleanly
+ * if interrupted, plus Screen Wake Lock and Pause/Stop/Restart support.
  */
 export async function separateAudioLocally(options: SeparateAudioOptions): Promise<SeparationResult> {
   const {
@@ -444,18 +918,20 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
     onProgress,
   } = options;
 
-  const targetOverlap = separationQuality === 'high' ? 0.5 : 0.25;
+  const modelInfo = getAiModelInfo(modelId);
+  const useDenoise = separationQuality === 'studio';
+  const targetOverlap = separationQuality === 'balanced' ? 0.25 : 0.5;
   const wakeLock = await acquireWakeLockController();
 
   try {
     throwIfAborted(signal);
     const hasWebGpu = await detectWebGpuAvailable();
     const executionProviders: ('webgpu' | 'wasm')[] = hasWebGpu ? ['webgpu', 'wasm'] : ['wasm'];
-    const backendLabel = hasWebGpu
-      ? 'WebGPU'
-      : typeof SharedArrayBuffer !== 'undefined' && self.crossOriginIsolated
+    const wasmBackendLabel =
+      typeof SharedArrayBuffer !== 'undefined' && self.crossOriginIsolated
         ? 'Multi-threaded CPU WASM'
         : 'CPU WASM';
+    const backendLabel = hasWebGpu ? 'WebGPU' : wasmBackendLabel;
 
     if (projectId && !resumeFromCheckpoint) {
       try {
@@ -465,13 +941,23 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
       }
     }
 
-    const modelDef = MODEL_REGISTRY[modelId];
-    const downloadedNow = await ensureModelCachedWithProgress(
-      modelDef.downloadUrl,
-      modelId,
-      onProgress,
-      signal
-    );
+    // Route Hybrid Transformer Demucs models to dedicated resumable waveform engine
+    if (modelInfo.architecture === 'htdemucs') {
+      return await separateWithHtDemucs({
+        file,
+        modelInfo,
+        separationQuality,
+        projectId,
+        resumeFromCheckpoint,
+        hasWebGpu,
+        wasmBackendLabel,
+        signal,
+        onProgress,
+      });
+    }
+
+    const mdxParams = modelInfo.mdxParams!;
+    const { downloadedNow } = await ensureModelCachedWithProgress(modelInfo, onProgress, signal, false);
     throwIfAborted(signal);
 
     const initPercent = downloadedNow ? 16 : 4;
@@ -480,7 +966,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
 
     onProgress?.({
       stage: 'initializing',
-      message: `Starting AI engine (${backendLabel})…`,
+      message: `Starting ${modelInfo.shortLabel} (${backendLabel})…`,
       percent: initPercent,
       detail: downloadedNow
         ? 'Initializing ONNX Runtime (first run also loads WASM engine)'
@@ -492,8 +978,21 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
     const estimatedChunks =
       durationSeconds && durationSeconds > 0 ? Math.max(1, Math.ceil(durationSeconds / approxChunkSec)) : null;
 
-    const separator = createSeparator(modelId, {
-      common: {
+    const primaryStemName = modelInfo.primaryStem === 'Vocals' ? 'vocals' : 'instrumental';
+    const secondaryStemName = primaryStemName === 'vocals' ? 'instrumental' : 'vocals';
+
+    const separator = new MDXSeparator(
+      {
+        modelPath: modelInfo.downloadUrl,
+        modelName: modelInfo.id,
+        modelUrl: modelInfo.downloadUrl,
+        modelData: {
+          ...mdxParams,
+          primary_stem: modelInfo.primaryStem,
+          ...(modelInfo.isKaraoke ? { is_karaoke: true } : {}),
+        },
+        primaryStemName,
+        secondaryStemName,
         logLevel: 'warn',
         onProgress: (libProg: LibSeparationProgress) => {
           if (libProg.stage === SeparationStage.Demixing) {
@@ -527,14 +1026,14 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
           }
         },
       },
-      mdx: {
+      {
         segmentSize: 256,
         overlap: targetOverlap,
         batchSize: 1,
         hopLength: 1024,
         executionProviders,
-      },
-    });
+      }
+    );
 
     await separator.loadModel();
     throwIfAborted(signal);
@@ -543,14 +1042,15 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
     const sourceObjectUrl = URL.createObjectURL(file);
 
     try {
-      // Resumable per-chunk demix path with lossless gain-domain reconstruction
+      // Resumable per-chunk demix path with lossless gain-domain reconstruction & optional Dual-Pass Denoise
       if (typeof sepInternal.runModel === 'function') {
+        const runMdxModel = sepInternal.runModel.bind(separator);
         const sampleRate = sepInternal.sampleRate || 44100;
-        const nFft = sepInternal.nFft || modelDef.modelData.mdx_n_fft_scale_set;
+        const nFft = sepInternal.nFft || mdxParams.mdx_n_fft_scale_set;
         const hopLength = sepInternal.hopLength || 1024;
         const segmentSize = sepInternal.segmentSize || 256;
         const overlap = sepInternal.overlap ?? targetOverlap;
-        const compensate = sepInternal.compensate || modelDef.modelData.compensate || 1;
+        const compensate = sepInternal.compensate || mdxParams.compensate || 1;
 
         const rawAudio = await AudioUtils.loadAudioFile(sourceObjectUrl, sampleRate);
         throwIfAborted(signal);
@@ -620,7 +1120,8 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
             const m = saved.meta;
             const compatible =
               m !== null &&
-              m.modelId === modelId &&
+              m.modelId === modelInfo.id &&
+              (m.separationQuality ?? 'balanced') === separationQuality &&
               m.totalChunks === totalChunks &&
               m.chunkSize === chunkSize &&
               m.stepSize === stepSize &&
@@ -650,7 +1151,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
           try {
             await initSeparationCheckpoint({
               projectId,
-              modelId,
+              modelId: modelInfo.id,
               separationQuality,
               totalChunks,
               chunkSize,
@@ -666,15 +1167,16 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
         throwIfAborted(signal);
         const startFrac = initialCompleted / totalChunks;
         const startPct = Math.round(demixStartPercent + startFrac * (demixEndPercent - demixStartPercent));
+        const qualityTag = useDenoise ? ' • Dual-Pass Denoise' : '';
 
         onProgress?.({
           stage: 'separating',
-          message: `Separating vocals (${backendLabel})…`,
+          message: `Separating vocals (${modelInfo.shortLabel}, ${backendLabel})…`,
           percent: startPct,
           detail:
             initialCompleted > 0
-              ? `Resumed at chunk ${initialCompleted} of ${totalChunks} — continuing…`
-              : `Processing chunk 1 of ${totalChunks} (saved after each chunk)…`,
+              ? `Resumed at chunk ${initialCompleted} of ${totalChunks}${qualityTag} — continuing…`
+              : `Processing chunk 1 of ${totalChunks}${qualityTag} (saved after each chunk)…`,
           completedChunks: initialCompleted,
           totalChunks,
         });
@@ -697,7 +1199,12 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
             );
           }
 
-          const chunkOut = await sepInternal.runModel(chunkInput, 1, chunkSize, false);
+          const chunkOut = await runChunkWithOptionalDenoise(
+            (inp) => runMdxModel(inp, 1, chunkSize, false),
+            chunkInput,
+            useDenoise,
+            signal
+          );
           // If user stopped/restarted mid-chunk, exit immediately without saving a discarded checkpoint
           if (signal?.aborted && getAbortReason(signal) !== 'pause') {
             throwIfAborted(signal);
@@ -712,7 +1219,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
             try {
               await saveSeparationCheckpointChunk({
                 projectId,
-                modelId,
+                modelId: modelInfo.id,
                 separationQuality,
                 chunkIndex: def.index,
                 completedChunks: completedTotal,
@@ -743,7 +1250,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
 
           onProgress?.({
             stage: 'separating',
-            message: `Separating vocals (${backendLabel})…`,
+            message: `Separating vocals (${modelInfo.shortLabel}, ${backendLabel})…`,
             percent: pct,
             detail: `Chunk ${completedTotal} of ${totalChunks}${etaStr}`,
             completedChunks: completedTotal,
@@ -783,9 +1290,9 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
 
         const primaryBuf = channelsToAudioBuffer(primarySource, sampleRate);
         const secondaryBuf = channelsToAudioBuffer(secondarySource, sampleRate);
-        const { instrumental, vocals } = assignStems(primaryBuf, secondaryBuf, modelId);
+        const { instrumental, vocals } = assignStems(primaryBuf, secondaryBuf, modelInfo.id);
 
-        return { instrumental, vocals, modelId, separationQuality };
+        return { instrumental, vocals, modelId: modelInfo.id, separationQuality };
       }
 
       // Fallback path if upstream library ever removes runModel
@@ -825,10 +1332,15 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
         }
       }
 
-      const { instrumental, vocals } = assignStems(bufA, bufB, modelId);
-      return { instrumental, vocals, modelId, separationQuality };
+      const { instrumental, vocals } = assignStems(bufA, bufB, modelInfo.id);
+      return { instrumental, vocals, modelId: modelInfo.id, separationQuality };
     } finally {
       URL.revokeObjectURL(sourceObjectUrl);
+      try {
+        await sepInternal.model?.release?.();
+      } catch {
+        // Ignore cleanup errors
+      }
     }
   } finally {
     wakeLock.release();

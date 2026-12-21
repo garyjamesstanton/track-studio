@@ -9,6 +9,7 @@ import {
   SeparationAbortedError,
 } from './separator';
 import {
+  getAiModelInfo,
   loadSettings,
   resetSettings,
   resolveProjectSettings,
@@ -302,7 +303,7 @@ function formatTime(sec: number): string {
 
 function formatModelLabel(modelId: AiModelId | null): string {
   if (!modelId) return 'AI';
-  return modelId === 'UVR_MDXNET_KARA_2' ? 'Karaoke (backing kept)' : modelId;
+  return getAiModelInfo(modelId).shortLabel;
 }
 
 function isAnyModalOpen(): boolean {
@@ -1059,7 +1060,15 @@ function drawWaveform(snap: PlaybackSnapshot): void {
 }
 
 function formatQualityLabel(quality: SeparationQuality | null | undefined): string {
-  return quality === 'high' ? 'High Fidelity (50% overlap)' : 'Balanced (25% overlap)';
+  if (quality === 'studio') return 'Studio Ultra (50% overlap + Dual-Pass Denoise)';
+  if (quality === 'high') return 'High Fidelity (50% overlap)';
+  return 'Balanced (25% overlap)';
+}
+
+function formatQualitySuffix(quality: SeparationQuality | null | undefined): string {
+  if (quality === 'studio') return ', Studio Ultra';
+  if (quality === 'high') return ', High Fidelity';
+  return '';
 }
 
 function getEffectiveSettings(project: ProjectRecord | null = activeProject): AppSettings {
@@ -1314,7 +1323,7 @@ function refreshProjectAiStatusUI(project: ProjectRecord | null = activeProject)
   const cp = project?.separationCheckpoint;
   if (cp && cp.totalChunks > 0) {
     const pct = Math.min(99, Math.round((cp.completedChunks / cp.totalChunks) * 100));
-    const qualNote = cp.separationQuality === 'high' ? ', High Fidelity' : '';
+    const qualNote = formatQualitySuffix(cp.separationQuality);
     setAiStatus(
       `Paused ${pct}%`,
       'badge-warn',
@@ -1332,7 +1341,7 @@ function refreshProjectAiStatusUI(project: ProjectRecord | null = activeProject)
     restartAiBtn.classList.remove('hidden');
   } else if (engine.hasSeparatedStems()) {
     const eff = getEffectiveSettings(project);
-    const qualSuffix = eff.separationQuality === 'high' ? ', High Fidelity' : '';
+    const qualSuffix = formatQualitySuffix(project?.separationQuality ?? eff.separationQuality);
     setAiStatus(
       'AI Ready',
       'badge-ready',
@@ -1707,7 +1716,7 @@ async function startSeparationJob(params: {
       syncSettingsUI();
 
       const modelLabel = formatModelLabel(result.modelId);
-      const qualNote = result.separationQuality === 'high' ? ', High Fidelity' : '';
+      const qualNote = formatQualitySuffix(result.separationQuality);
       setAiStatus(
         'AI Ready',
         'badge-ready',

@@ -13,9 +13,9 @@ A 100% browser-local web app for desktop and mobile devices — no server backen
 - **Folders & Organization:** Create nested folders, move projects between folders, search across folders/projects/keys, and easily rename projects and folders inline. Deleting a folder safely moves its contents up to the parent folder.
 
 ### 2. Resumable On-Device AI Vocal Separation
-- **MDX-Net Models (`onnxruntime-web`):** Runs via WebGPU when available or multi-threaded WASM (`SharedArrayBuffer`).
+- **7 On-Device AI Models (`onnxruntime-web`):** Choose from fast mobile-friendly Karaoke, high-quality UVR MDX-Net instrumental & vocal specialists (`Inst HQ 4`, `Inst HQ 3`, `Voc FT`, `Kim Vocal 2`, `MDX-Net Main`), or Meta's **HT-Demucs** Hybrid Transformer flagship. Runs via WebGPU when available or multi-threaded WASM (`SharedArrayBuffer`).
 - **Bit-Exact Master Gain Reconstruction:** Restores the AI stem back to the exact original master gain domain and derives the complementary stem directly from the untouched original Float32 mix (`backing + vocals === original` bit-for-bit, with zero artificial re-normalization).
-- **Selectable Separation Quality:** Choose **Balanced (25% overlap, faster)** or **High Fidelity (50% overlap, cleaner chunk boundaries & lower bleed)**.
+- **Selectable Separation Quality:** Choose **Balanced (25% overlap, faster)**, **High Fidelity (50% overlap, cleaner boundaries & lower bleed)**, or **Studio Ultra (50% overlap + UVR dual-pass phase-inverted denoise for the cleanest possible stems)**.
 - **Live Progress Bar & ETA:** Shows streaming model download progress (MB & %), chunk-by-chunk separation progress, elapsed time, and remaining ETA.
 - **Background, Pause/Stop & Resumable Execution:**
   - **Pause** anytime (from Studio or the Home background banner) to finish & save the current chunk's **32-bit float checkpoint** in IndexedDB and resume later, or **Stop** to cancel and discard partial progress (while keeping any previously saved stems intact).
@@ -64,11 +64,12 @@ A 100% browser-local web app for desktop and mobile devices — no server backen
 └── src/
     ├── main.ts                 # UI controller, library/project state, background job manager
     ├── audioEngine.ts          # Dual-stretcher live DSP, stem mixer, speed control, auto-leveling
-    ├── separator.ts            # Local MDX-Net AI separation, download/chunk progress, Wake Lock
-    ├── storage.ts              # IndexedDB v2 store (folders, projects, PCM stems, checkpoints)
+    ├── separator.ts            # Local MDX-Net & HT-Demucs AI separation, Dual-Pass Denoise, Wake Lock
+    ├── htdemucs.ts             # Browser-optimized HT-Demucs STFT/iSTFT & dual-branch reconstruction
+    ├── storage.ts              # IndexedDB v2 store (folders, projects, 32-bit float stems, checkpoints)
     ├── exporter.ts             # Offline pitch/speed rendering, RMS vocal matching, WAV/MP3 export
     ├── pitch.ts                # Musical key detection (Krumhansl-Schmuckler) & YIN live tuner
-    ├── settings.ts             # Persistent user preferences (localStorage)
+    ├── settings.ts             # Persistent user preferences & AI model catalog
     ├── style.css               # Mobile-first dark UI styling
     └── types/
         └── signalsmith-stretch.d.ts
@@ -118,8 +119,17 @@ This runs TypeScript type-checking (`tsc`) followed by `vite build`, outputting 
 
 ## AI Models (Cached Locally After First Use)
 
+### Fast / Mobile-Friendly
 - **`UVR_MDXNET_KARA_2`** (~50 MB, default) — Karaoke model: strips the lead vocal while keeping backing harmonies intact. Fastest on phones.
-- **`UVR-MDX-NET-Voc_FT`** (~67 MB) — Strips both lead and backing vocals.
-- **`Kim_Vocal_2`** (~67 MB) — Alternative full vocal-removal model.
 
-You can switch models, inspect device hardware/storage usage, or clear the local model cache anytime from the **Settings** drawer.
+### High Quality — Full Vocal Removal (MDX-Net)
+- **`UVR-MDX-NET-Inst_HQ_4`** (~56 MB) — UVR's latest HQ instrumental specialist for crisp, clean backing tracks with low vocal bleed.
+- **`UVR-MDX-NET-Inst_HQ_3`** (~64 MB) — 6144-FFT HQ instrumental specialist tuned for natural instrument tone.
+- **`UVR-MDX-NET-Voc_FT`** (~64 MB) — Fine-tuned 7680-FFT vocal specialist; strips both lead and backing vocals.
+- **`Kim_Vocal_2`** (~64 MB) — High-accuracy 7680-FFT vocal specialist great for dense pop/rock mixes and clean acapellas.
+- **`UVR_MDXNET_Main`** (~64 MB) — Classic all-rounder full vocal-removal model.
+
+### Studio Flagship — Heavy / Slower on Phones (Resumable)
+- **`HTDemucs`** (~172 MB, `htdemucs_embedded.onnx`) — Meta's Hybrid Transformer Demucs model. Processes both waveform and complex spectrogram branches through cross-domain Transformers for studio-grade vocal separation and natural drum/instrument preservation. Slower on mobile devices, with automatic per-chunk 32-bit float checkpointing so you can pause, resume across restarts, or stop and switch to a faster model anytime.
+
+You can switch models or separation quality (`Balanced`, `High Fidelity`, `Studio Ultra`), inspect device hardware/storage usage, or clear the local model cache anytime from **Settings** (either globally from Home or per-project inside Studio).
