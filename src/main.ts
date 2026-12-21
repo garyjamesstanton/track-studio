@@ -52,6 +52,8 @@ let detectedKey: KeyDetectionResult | null = null;
 let waveformPeaks: Float32Array | null = null;
 let semitones = 0;
 let cents = 0;
+let speedCoarse = 100; // 50..150 in 5% steps
+let speedFine = 0; // -5..+5 in 1% steps
 let isExporting = false;
 let metaSaveTimer: number | null = null;
 
@@ -77,6 +79,7 @@ let lastSnapshot: PlaybackSnapshot = {
   loopStart: null,
   loopEnd: null,
   livePitch: null,
+  vocalAutoGainDb: 0,
 };
 
 // DOM references
@@ -154,12 +157,21 @@ const setLoopBBtn = $<HTMLButtonElement>('setLoopBBtn');
 const clearLoopBtn = $<HTMLButtonElement>('clearLoopBtn');
 const loopStatus = $<HTMLElement>('loopStatus');
 
+const resetVolumesBtn = $<HTMLButtonElement>('resetVolumesBtn');
+const vocalAutoGainPill = $<HTMLElement>('vocalAutoGainPill');
 const vocalPercentLabel = $<HTMLElement>('vocalPercentLabel');
 const vocalNotReadyHint = $<HTMLElement>('vocalNotReadyHint');
 const vocalSlider = $<HTMLInputElement>('vocalSlider');
 const presetNoVocals = $<HTMLButtonElement>('presetNoVocals');
 const presetGuide = $<HTMLButtonElement>('presetGuide');
 const presetOriginal = $<HTMLButtonElement>('presetOriginal');
+
+const backingStemLabel = $<HTMLElement>('backingStemLabel');
+const backingPercentLabel = $<HTMLElement>('backingPercentLabel');
+const backingSlider = $<HTMLInputElement>('backingSlider');
+const presetBackingMute = $<HTMLButtonElement>('presetBackingMute');
+const presetBackingHalf = $<HTMLButtonElement>('presetBackingHalf');
+const presetBackingOriginal = $<HTMLButtonElement>('presetBackingOriginal');
 
 const resetPitchBtn = $<HTMLButtonElement>('resetPitchBtn');
 const keyDisplayRow = $<HTMLElement>('keyDisplayRow');
@@ -182,6 +194,15 @@ const liveHzValue = $<HTMLElement>('liveHzValue');
 const liveCentsLabel = $<HTMLElement>('liveCentsLabel');
 const tunerNeedle = $<HTMLElement>('tunerNeedle');
 
+const speedCard = $<HTMLElement>('speedCard');
+const resetSpeedBtn = $<HTMLButtonElement>('resetSpeedBtn');
+const speedDownBtn = $<HTMLButtonElement>('speedDownBtn');
+const speedUpBtn = $<HTMLButtonElement>('speedUpBtn');
+const speedValue = $<HTMLElement>('speedValue');
+const speedHint = $<HTMLElement>('speedHint');
+const speedFineSlider = $<HTMLInputElement>('speedFineSlider');
+const speedFineValue = $<HTMLElement>('speedFineValue');
+
 const saveTrackBtn = $<HTMLButtonElement>('saveTrackBtn');
 const exportFormatBadge = $<HTMLElement>('exportFormatBadge');
 const exportProgressText = $<HTMLElement>('exportProgressText');
@@ -195,10 +216,12 @@ const settingShowKey = $<HTMLInputElement>('settingShowKey');
 const settingShowLivePitch = $<HTMLInputElement>('settingShowLivePitch');
 const settingLivePitchSource = $<HTMLSelectElement>('settingLivePitchSource');
 const settingShowFineTune = $<HTMLInputElement>('settingShowFineTune');
+const settingShowSpeed = $<HTMLInputElement>('settingShowSpeed');
 const settingShowLoop = $<HTMLInputElement>('settingShowLoop');
 const settingAiModel = $<HTMLSelectElement>('settingAiModel');
 const settingAutoSeparate = $<HTMLInputElement>('settingAutoSeparate');
 const settingFormantComp = $<HTMLInputElement>('settingFormantComp');
+const settingAutoLevelVocals = $<HTMLInputElement>('settingAutoLevelVocals');
 const settingExportFormat = $<HTMLSelectElement>('settingExportFormat');
 
 const hardwareStatus = $<HTMLElement>('hardwareStatus');
@@ -762,8 +785,16 @@ function renderLibrary(): void {
     if (project.semitones !== 0) {
       metaParts.push(`${project.semitones > 0 ? '+' : ''}${project.semitones} st`);
     }
+    const savedSpeedPct = project.speedPercent ?? 100;
+    if (savedSpeedPct !== 100) {
+      metaParts.push(`Speed ${savedSpeedPct}%`);
+    }
     if (project.hasSeparatedStems) {
       metaParts.push(`Vocals ${Math.round(project.vocalLevel * 100)}%`);
+      const backingPct = Math.round((project.backingLevel ?? 1.0) * 100);
+      if (backingPct !== 100) {
+        metaParts.push(`Backing ${backingPct}%`);
+      }
     }
     if (q && project.folderId) {
       metaParts.push(`📁 ${getFolderName(project.folderId)}`);
@@ -887,9 +918,11 @@ async function flushProjectMetaSave(): Promise<void> {
   const { loopStart, loopEnd } = engine.getLoopRange();
   try {
     const updated = await updateProjectMeta(activeProject.id, {
+      backingLevel: engine.getBackingLevel(),
       vocalLevel: engine.getVocalLevel(),
       semitones,
       cents,
+      speedPercent: getSpeedPercent(),
       loopStart,
       loopEnd,
       detectedKey,
@@ -995,15 +1028,18 @@ function syncSettingsUI(): void {
   settingShowLivePitch.checked = settings.showLivePitch;
   settingLivePitchSource.value = settings.livePitchSource;
   settingShowFineTune.checked = settings.showFineTune;
+  settingShowSpeed.checked = settings.showSpeed;
   settingShowLoop.checked = settings.showLoop;
   settingAiModel.value = settings.aiModel;
   settingAutoSeparate.checked = settings.autoSeparate;
   settingFormantComp.checked = settings.formantCompensation;
+  settingAutoLevelVocals.checked = settings.autoLevelVocals;
   settingExportFormat.value = settings.exportFormat;
 
   keyDisplayRow.classList.toggle('hidden', !settings.showKey);
   livePitchRow.classList.toggle('hidden', !settings.showLivePitch);
   fineTuneRow.classList.toggle('hidden', !settings.showFineTune);
+  speedCard.classList.toggle('hidden', !settings.showSpeed);
   loopRow.classList.toggle('hidden', !settings.showLoop);
 
   livePitchSourceLabel.textContent =
@@ -1013,13 +1049,25 @@ function syncSettingsUI(): void {
 
   exportFormatBadge.textContent = settings.exportFormat.toUpperCase();
   engine.setLivePitchSource(settings.livePitchSource);
+  engine.setAutoLevelVocals(settings.autoLevelVocals);
   engine.setPitch(semitones, cents, settings.formantCompensation);
+  updateAutoGainPill(engine.getVocalAutoGainDb());
+}
+
+function updateAutoGainPill(db: number): void {
+  if (!settings.autoLevelVocals || !engine.hasSeparatedStems() || Math.abs(db) < 0.2) {
+    vocalAutoGainPill.classList.add('hidden');
+    return;
+  }
+  const sign = db > 0 ? '+' : '−';
+  vocalAutoGainPill.textContent = `Auto ${sign}${Math.abs(db).toFixed(1)} dB`;
+  vocalAutoGainPill.classList.remove('hidden');
 }
 
 function updateVocalUI(): void {
-  const pct = Math.round(engine.getVocalLevel() * 100);
-  vocalSlider.value = String(pct);
-  vocalPercentLabel.textContent = `${pct}%`;
+  const vocPct = Math.round(engine.getVocalLevel() * 100);
+  vocalSlider.value = String(vocPct);
+  vocalPercentLabel.textContent = `${vocPct}%`;
 
   const ready = engine.hasSeparatedStems();
   vocalSlider.disabled = !ready;
@@ -1028,9 +1076,52 @@ function updateVocalUI(): void {
   presetOriginal.disabled = !ready;
   vocalNotReadyHint.classList.toggle('hidden', ready);
 
-  presetNoVocals.classList.toggle('active-preset', ready && pct === 0);
-  presetGuide.classList.toggle('active-preset', ready && pct === 15);
-  presetOriginal.classList.toggle('active-preset', ready && pct === 100);
+  presetNoVocals.classList.toggle('active-preset', ready && vocPct === 0);
+  presetGuide.classList.toggle('active-preset', ready && vocPct === 15);
+  presetOriginal.classList.toggle('active-preset', ready && vocPct === 100);
+
+  const backingPct = Math.round(engine.getBackingLevel() * 100);
+  backingStemLabel.textContent = ready ? 'Backing Track' : 'Track Volume';
+  backingSlider.value = String(backingPct);
+  backingPercentLabel.textContent = `${backingPct}%`;
+  presetBackingMute.classList.toggle('active-preset', backingPct === 0);
+  presetBackingHalf.classList.toggle('active-preset', backingPct === 50);
+  presetBackingOriginal.classList.toggle('active-preset', backingPct === 100);
+
+  updateAutoGainPill(engine.getVocalAutoGainDb());
+}
+
+function getSpeedPercent(): number {
+  return Math.max(50, Math.min(150, speedCoarse + speedFine));
+}
+
+function setSpeedFromPercent(percent: number): void {
+  const clamped = Math.max(50, Math.min(150, Math.round(percent)));
+  speedCoarse = Math.max(50, Math.min(150, Math.round(clamped / 5) * 5));
+  speedFine = clamped - speedCoarse;
+}
+
+function updateSpeedUI(): void {
+  const totalPct = getSpeedPercent();
+  const rate = totalPct / 100;
+  speedValue.textContent = `${totalPct}%`;
+
+  if (totalPct === 100) {
+    speedHint.textContent = '1.00× • Original speed';
+  } else {
+    const dir = totalPct < 100 ? 'Slower' : 'Faster';
+    speedHint.textContent = `${rate.toFixed(2)}× • ${dir}`;
+  }
+
+  speedFineSlider.value = String(speedFine);
+  const fineSign = speedFine > 0 ? '+' : speedFine < 0 ? '−' : '';
+  speedFineValue.textContent = `${fineSign}${Math.abs(speedFine)}%`;
+
+  speedDownBtn.disabled = totalPct <= 50;
+  speedUpBtn.disabled = totalPct >= 150;
+
+  engine.setPlaybackRate(rate);
+  updateAutoGainPill(engine.getVocalAutoGainDb());
 }
 
 function updatePitchUI(): void {
@@ -1051,6 +1142,7 @@ function updatePitchUI(): void {
   transposedKeyValue.textContent = detectedKey ? transposeKey(detectedKey, semitones) : '—';
 
   engine.setPitch(semitones, cents, settings.formantCompensation);
+  updateAutoGainPill(engine.getVocalAutoGainDb());
 }
 
 // ---------------- AI Separation & Background Job Manager ----------------
@@ -1453,7 +1545,11 @@ async function handleFileSelected(file: File): Promise<void> {
   detectedKey = null;
   semitones = 0;
   cents = 0;
+  speedCoarse = 100;
+  speedFine = 0;
+  engine.setBackingLevel(1.0);
   engine.setVocalLevel(1.0);
+  engine.setPlaybackRate(1.0);
 
   showStudioView();
   trackNameEl.textContent = file.name.replace(/\.[^/.]+$/, '') || file.name;
@@ -1479,6 +1575,7 @@ async function handleFileSelected(file: File): Promise<void> {
 
     detectedKey = detectMusicalKey(decoded);
     updatePitchUI();
+    updateSpeedUI();
     updateVocalUI();
     drawWaveform(lastSnapshot);
 
@@ -1531,6 +1628,7 @@ async function openSavedProject(project: ProjectRecord): Promise<void> {
   detectedKey = fresh.detectedKey;
   semitones = fresh.semitones;
   cents = fresh.cents;
+  setSpeedFromPercent(fresh.speedPercent ?? 100);
 
   showStudioView();
   trackNameEl.textContent = fresh.name;
@@ -1555,6 +1653,7 @@ async function openSavedProject(project: ProjectRecord): Promise<void> {
     const ctx = await engine.ensureContext(false);
     const loaded = await loadProjectAudio(fresh.id, ctx);
     currentFile = loaded.originalFile;
+    const savedBackingLevel = fresh.backingLevel ?? 1.0;
 
     if (loaded.instrumentalBuffer && loaded.vocalsBuffer) {
       await engine.loadBuffers({
@@ -1563,6 +1662,7 @@ async function openSavedProject(project: ProjectRecord): Promise<void> {
         vocals: loaded.vocalsBuffer,
       });
       waveformPeaks = buildWaveformPeaks(loaded.instrumentalBuffer);
+      engine.setBackingLevel(savedBackingLevel);
       engine.setVocalLevel(fresh.vocalLevel);
       engine.setLoopRange(fresh.loopStart, fresh.loopEnd);
 
@@ -1579,6 +1679,7 @@ async function openSavedProject(project: ProjectRecord): Promise<void> {
         vocals: null,
       });
       waveformPeaks = buildWaveformPeaks(loaded.originalBuffer);
+      engine.setBackingLevel(savedBackingLevel);
       engine.setVocalLevel(1.0);
       engine.setLoopRange(fresh.loopStart, fresh.loopEnd);
 
@@ -1642,6 +1743,7 @@ async function openSavedProject(project: ProjectRecord): Promise<void> {
     memoryWarning.classList.toggle('hidden', !(isMobile && durMin > 7 && !fresh.hasSeparatedStems));
 
     updatePitchUI();
+    updateSpeedUI();
     updateVocalUI();
     syncSettingsUI();
     drawWaveform(lastSnapshot);
@@ -1663,6 +1765,7 @@ engine.setTickListener((snap) => {
   currentTimeLabel.textContent = formatTime(snap.currentTime);
   durationLabel.textContent = formatTime(snap.duration);
   playPauseBtn.textContent = snap.isPlaying ? 'Pause' : 'Play';
+  updateAutoGainPill(snap.vocalAutoGainDb);
 
   const hasLoop = snap.loopStart !== null;
   clearLoopBtn.disabled = !hasLoop;
@@ -1877,7 +1980,16 @@ swapStemsBtn.addEventListener('click', async () => {
   }
 });
 
-// Vocal controls
+// Stem volume controls
+resetVolumesBtn.addEventListener('click', () => {
+  engine.setBackingLevel(1.0);
+  if (engine.hasSeparatedStems()) {
+    engine.setVocalLevel(1.0);
+  }
+  updateVocalUI();
+  scheduleProjectMetaSave();
+});
+
 vocalSlider.addEventListener('input', () => {
   const pct = Number(vocalSlider.value);
   engine.setVocalLevel(pct / 100);
@@ -1896,6 +2008,28 @@ presetGuide.addEventListener('click', () => {
 });
 presetOriginal.addEventListener('click', () => {
   engine.setVocalLevel(1.0);
+  updateVocalUI();
+  scheduleProjectMetaSave();
+});
+
+backingSlider.addEventListener('input', () => {
+  const pct = Number(backingSlider.value);
+  engine.setBackingLevel(pct / 100);
+  updateVocalUI();
+  scheduleProjectMetaSave();
+});
+presetBackingMute.addEventListener('click', () => {
+  engine.setBackingLevel(0);
+  updateVocalUI();
+  scheduleProjectMetaSave();
+});
+presetBackingHalf.addEventListener('click', () => {
+  engine.setBackingLevel(0.5);
+  updateVocalUI();
+  scheduleProjectMetaSave();
+});
+presetBackingOriginal.addEventListener('click', () => {
+  engine.setBackingLevel(1.0);
   updateVocalUI();
   scheduleProjectMetaSave();
 });
@@ -1927,6 +2061,43 @@ resetPitchBtn.addEventListener('click', () => {
   scheduleProjectMetaSave();
 });
 
+// Speed / Tempo controls (coarse ±5% + fine ±1%)
+speedDownBtn.addEventListener('click', () => {
+  if (speedCoarse > 50) {
+    speedCoarse = Math.max(50, speedCoarse - 5);
+  } else if (speedFine > 0) {
+    speedFine = 0;
+  }
+  if (speedCoarse + speedFine < 50) {
+    speedFine = 50 - speedCoarse;
+  }
+  updateSpeedUI();
+  scheduleProjectMetaSave();
+});
+speedUpBtn.addEventListener('click', () => {
+  if (speedCoarse < 150) {
+    speedCoarse = Math.min(150, speedCoarse + 5);
+  } else if (speedFine < 0) {
+    speedFine = 0;
+  }
+  if (speedCoarse + speedFine > 150) {
+    speedFine = 150 - speedCoarse;
+  }
+  updateSpeedUI();
+  scheduleProjectMetaSave();
+});
+speedFineSlider.addEventListener('input', () => {
+  speedFine = Number(speedFineSlider.value);
+  updateSpeedUI();
+  scheduleProjectMetaSave();
+});
+resetSpeedBtn.addEventListener('click', () => {
+  speedCoarse = 100;
+  speedFine = 0;
+  updateSpeedUI();
+  scheduleProjectMetaSave();
+});
+
 // Export audio file
 saveTrackBtn.addEventListener('click', async () => {
   if (!engine.instrumentalBuffer || !currentFile || isExporting) return;
@@ -1935,12 +2106,16 @@ saveTrackBtn.addEventListener('click', async () => {
   exportProgressText.classList.remove('hidden');
 
   try {
+    const speedPct = getSpeedPercent();
     const blob = await exportFinalTrack({
       instrumental: engine.instrumentalBuffer,
       vocals: engine.vocalsBuffer,
+      backingLevel: engine.getBackingLevel(),
       vocalLevel: engine.getVocalLevel(),
       totalSemitones: engine.getTotalSemitones(),
+      playbackRate: engine.getPlaybackRate(),
       formantCompensation: settings.formantCompensation,
+      autoLevelVocals: settings.autoLevelVocals,
       format: settings.exportFormat,
       onStatus: (msg) => {
         exportProgressText.textContent = msg;
@@ -1952,8 +2127,10 @@ saveTrackBtn.addEventListener('click', async () => {
       baseName,
       engine.hasSeparatedStems(),
       Math.round(engine.getVocalLevel() * 100),
+      Math.round(engine.getBackingLevel() * 100),
       semitones,
       cents,
+      speedPct,
       detectedKey ? transposeKey(detectedKey, semitones) : null,
       settings.exportFormat
     );
@@ -2006,6 +2183,9 @@ settingLivePitchSource.addEventListener('change', () =>
 settingShowFineTune.addEventListener('change', () =>
   updateSetting('showFineTune', settingShowFineTune.checked)
 );
+settingShowSpeed.addEventListener('change', () =>
+  updateSetting('showSpeed', settingShowSpeed.checked)
+);
 settingShowLoop.addEventListener('change', () => updateSetting('showLoop', settingShowLoop.checked));
 settingAiModel.addEventListener('change', () =>
   updateSetting('aiModel', settingAiModel.value as AiModelId)
@@ -2015,6 +2195,9 @@ settingAutoSeparate.addEventListener('change', () =>
 );
 settingFormantComp.addEventListener('change', () =>
   updateSetting('formantCompensation', settingFormantComp.checked)
+);
+settingAutoLevelVocals.addEventListener('change', () =>
+  updateSetting('autoLevelVocals', settingAutoLevelVocals.checked)
 );
 settingExportFormat.addEventListener('change', () =>
   updateSetting('exportFormat', settingExportFormat.value as ExportFormat)
@@ -2072,6 +2255,7 @@ window.addEventListener('keydown', (e) => {
 // Initial boot
 syncSettingsUI();
 updatePitchUI();
+updateSpeedUI();
 updateVocalUI();
 showHomeView();
 libraryLoading.classList.remove('hidden');

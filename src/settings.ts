@@ -7,10 +7,12 @@ export interface AppSettings {
   showLivePitch: boolean;
   livePitchSource: LivePitchSource;
   showFineTune: boolean;
+  showSpeed: boolean;
   showLoop: boolean;
   aiModel: AiModelId;
   autoSeparate: boolean;
   formantCompensation: boolean;
+  autoLevelVocals: boolean;
   exportFormat: ExportFormat;
 }
 
@@ -19,10 +21,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showLivePitch: true,
   livePitchSource: 'vocals',
   showFineTune: false,
+  showSpeed: true,
   showLoop: true,
   aiModel: 'UVR_MDXNET_KARA_2',
   autoSeparate: true,
   formantCompensation: true,
+  autoLevelVocals: true,
   exportFormat: 'wav',
 };
 

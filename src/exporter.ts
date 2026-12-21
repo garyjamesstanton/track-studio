@@ -5,11 +5,74 @@ import type { ExportFormat } from './settings';
 export interface ExportOptions {
   instrumental: AudioBuffer;
   vocals: AudioBuffer | null;
-  vocalLevel: number; // 0..1
+  backingLevel: number; // 0..1.5
+  vocalLevel: number; // 0..1.5
   totalSemitones: number;
+  playbackRate: number; // 0.5..1.5
   formantCompensation: boolean;
+  autoLevelVocals: boolean;
   format: ExportFormat;
   onStatus?: (msg: string) => void;
+}
+
+/**
+ * Computes active-passage RMS across stereo channels (ignoring silence below -40 dBFS)
+ * so loudness comparison between original and pitch-shifted/stretched stems is unaffected by gaps.
+ */
+function computeActiveRms(buffer: AudioBuffer): number {
+  const ch0 = buffer.getChannelData(0);
+  const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : ch0;
+  const blockSize = 1024;
+  const thresholdSq = 0.01 * 0.01; // -40 dBFS
+
+  let activeSumSq = 0;
+  let activeCount = 0;
+  let totalSumSq = 0;
+
+  for (let start = 0; start < ch0.length; start += blockSize) {
+    const end = Math.min(ch0.length, start + blockSize);
+    let blockSumSq = 0;
+    for (let i = start; i < end; i++) {
+      const s0 = ch0[i];
+      const s1 = ch1[i];
+      blockSumSq += 0.5 * (s0 * s0 + s1 * s1);
+    }
+    const len = end - start;
+    totalSumSq += blockSumSq;
+    if (len > 0 && blockSumSq / len >= thresholdSq) {
+      activeSumSq += blockSumSq;
+      activeCount += len;
+    }
+  }
+
+  if (activeCount > 0) {
+    return Math.sqrt(activeSumSq / activeCount);
+  }
+  return ch0.length > 0 ? Math.sqrt(totalSumSq / ch0.length) : 0;
+}
+
+/**
+ * Scales an AudioBuffer in place to match the original buffer's active RMS loudness.
+ */
+function matchBufferLoudness(
+  original: AudioBuffer,
+  processed: AudioBuffer,
+  minGain: number,
+  maxGain: number
+): void {
+  const origRms = computeActiveRms(original);
+  const procRms = computeActiveRms(processed);
+  if (origRms < 0.004 || procRms < 0.001) return;
+
+  const gain = Math.max(minGain, Math.min(maxGain, origRms / procRms));
+  if (Math.abs(gain - 1.0) < 0.02) return;
+
+  for (let ch = 0; ch < processed.numberOfChannels; ch++) {
+    const data = processed.getChannelData(ch);
+    for (let i = 0; i < data.length; i++) {
+      data[i] *= gain;
+    }
+  }
 }
 
 /**
@@ -18,6 +81,7 @@ export interface ExportOptions {
 function mixStemsToStereo(
   instrumental: AudioBuffer,
   vocals: AudioBuffer | null,
+  backingLevel: number,
   vocalLevel: number
 ): { left: Float32Array<ArrayBuffer>; right: Float32Array<ArrayBuffer>; sampleRate: number } {
   const length = vocals
@@ -40,8 +104,8 @@ function mixStemsToStereo(
 
   let peak = 0;
   for (let i = 0; i < length; i++) {
-    let l = i < instL.length ? instL[i] : 0;
-    let r = i < instR.length ? instR[i] : 0;
+    let l = i < instL.length && backingLevel > 0 ? instL[i] * backingLevel : 0;
+    let r = i < instR.length && backingLevel > 0 ? instR[i] * backingLevel : 0;
 
     if (vocL && vocR && vocalLevel > 0) {
       if (i < vocL.length) l += vocL[i] * vocalLevel;
@@ -66,19 +130,23 @@ function mixStemsToStereo(
   return { left, right, sampleRate };
 }
 
-async function pitchShiftBufferOffline(
+async function processBufferOffline(
   buffer: AudioBuffer,
   totalSemitones: number,
+  playbackRate: number,
   formantCompensation: boolean
 ): Promise<AudioBuffer> {
   const length = buffer.length;
   const sampleRate = buffer.sampleRate;
+  const rate = Math.max(0.5, Math.min(1.5, playbackRate));
+  const outputLength = Math.max(1, Math.round(length / rate));
+
   const left = new Float32Array(length);
   const right = new Float32Array(length);
   left.set(buffer.getChannelData(0));
   right.set(buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : buffer.getChannelData(0));
 
-  const offlineCtx = new OfflineAudioContext(2, length, sampleRate);
+  const offlineCtx = new OfflineAudioContext(2, outputLength, sampleRate);
   const stretch = await SignalsmithStretch(offlineCtx, {
     numberOfInputs: 0,
     numberOfOutputs: 1,
@@ -96,7 +164,7 @@ async function pitchShiftBufferOffline(
     output: 0,
     active: true,
     input: 0,
-    rate: 1,
+    rate,
     semitones: totalSemitones,
     tonalityHz: 8000,
     formantSemitones: 0,
@@ -107,15 +175,20 @@ async function pitchShiftBufferOffline(
 }
 
 /**
- * Renders the final mixed & pitch-shifted track offline into an AudioBuffer.
+ * Renders the final mixed, pitch-shifted, and speed-adjusted track offline into an AudioBuffer.
  */
 async function renderProcessedBuffer(opts: ExportOptions): Promise<AudioBuffer> {
-  // Fast path: no pitch shift needed (100% untouched audio)
-  if (Math.abs(opts.totalSemitones) < 0.001) {
+  const rate = Math.max(0.5, Math.min(1.5, opts.playbackRate || 1.0));
+  const needsPitch = Math.abs(opts.totalSemitones) >= 0.001;
+  const needsSpeed = Math.abs(rate - 1.0) >= 0.001;
+
+  // Fast path: no pitch shift or speed change needed (100% untouched audio)
+  if (!needsPitch && !needsSpeed) {
     opts.onStatus?.('Mixing stems…');
     const { left, right, sampleRate } = mixStemsToStereo(
       opts.instrumental,
       opts.vocals,
+      opts.backingLevel,
       opts.vocalLevel
     );
     const out = new AudioBuffer({
@@ -128,22 +201,52 @@ async function renderProcessedBuffer(opts: ExportOptions): Promise<AudioBuffer> 
     return out;
   }
 
-  // Pitch-shift backing track with formantCompensation=false so instruments stay clean & natural
-  opts.onStatus?.('Pitch-shifting backing track offline…');
-  const shiftedInst = await pitchShiftBufferOffline(opts.instrumental, opts.totalSemitones, false);
+  const actionLabel =
+    needsPitch && needsSpeed
+      ? 'Pitch & speed-shifting'
+      : needsSpeed
+        ? 'Speed-adjusting'
+        : 'Pitch-shifting';
 
-  let shiftedVocals: AudioBuffer | null = null;
+  // Backing track ALWAYS uses formantCompensation=false so instruments stay clean & natural
+  let processedInst: AudioBuffer;
+  if (opts.backingLevel > 0.001) {
+    opts.onStatus?.(`${actionLabel} backing track offline…`);
+    processedInst = await processBufferOffline(
+      opts.instrumental,
+      opts.totalSemitones,
+      rate,
+      false
+    );
+  } else {
+    processedInst = new AudioBuffer({
+      length: Math.max(1, Math.round(opts.instrumental.length / rate)),
+      numberOfChannels: 2,
+      sampleRate: opts.instrumental.sampleRate,
+    });
+  }
+
+  let processedVocals: AudioBuffer | null = null;
   if (opts.vocals && opts.vocalLevel > 0.001) {
-    opts.onStatus?.('Pitch-shifting vocal stem offline…');
-    shiftedVocals = await pitchShiftBufferOffline(
+    opts.onStatus?.(`${actionLabel} vocal stem offline…`);
+    processedVocals = await processBufferOffline(
       opts.vocals,
       opts.totalSemitones,
+      rate,
       opts.formantCompensation
     );
+    if (opts.autoLevelVocals) {
+      matchBufferLoudness(opts.vocals, processedVocals, 0.85, 2.25);
+    }
   }
 
   opts.onStatus?.('Mixing final stems…');
-  const { left, right, sampleRate } = mixStemsToStereo(shiftedInst, shiftedVocals, opts.vocalLevel);
+  const { left, right, sampleRate } = mixStemsToStereo(
+    processedInst,
+    processedVocals,
+    opts.backingLevel,
+    opts.vocalLevel
+  );
   const out = new AudioBuffer({
     length: left.length,
     numberOfChannels: 2,
@@ -261,8 +364,10 @@ export function buildExportFilename(
   originalFilename: string,
   hasSeparated: boolean,
   vocalPercent: number,
+  backingPercent: number,
   semitones: number,
   cents: number,
+  speedPercent: number,
   transposedKey: string | null,
   format: ExportFormat
 ): string {
@@ -273,8 +378,15 @@ export function buildExportFilename(
 
   const parts = [base];
   if (hasSeparated) {
-    if (vocalPercent === 0) parts.push('NoVocals');
-    else if (vocalPercent < 100) parts.push(`Vocals${vocalPercent}pct`);
+    if (backingPercent === 0 && vocalPercent > 0) {
+      parts.push('VocalsOnly');
+    } else {
+      if (vocalPercent === 0) parts.push('NoVocals');
+      else if (vocalPercent !== 100) parts.push(`Vocals${vocalPercent}pct`);
+      if (backingPercent !== 100) parts.push(`Backing${backingPercent}pct`);
+    }
+  } else if (backingPercent !== 100) {
+    parts.push(`Vol${backingPercent}pct`);
   }
 
   if (semitones !== 0) {
@@ -282,6 +394,9 @@ export function buildExportFilename(
   }
   if (cents !== 0) {
     parts.push(`${cents > 0 ? '+' : ''}${cents}c`);
+  }
+  if (speedPercent !== 100) {
+    parts.push(`${speedPercent}pctSpeed`);
   }
   if (transposedKey && transposedKey !== '—') {
     parts.push(`Key_${transposedKey.replace(/\s+/g, '')}`);

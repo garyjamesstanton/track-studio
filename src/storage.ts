@@ -24,9 +24,11 @@ export interface ProjectRecord {
   sampleRate: number;
   numberOfChannels: number;
   detectedKey: KeyDetectionResult | null;
-  vocalLevel: number; // 0..1
+  backingLevel?: number; // 0..1.5 (defaults to 1.0)
+  vocalLevel: number; // 0..1.5
   semitones: number; // -12..+12
   cents: number; // -50..+50
+  speedPercent?: number; // 50..150 (defaults to 100)
   loopStart: number | null;
   loopEnd: number | null;
   hasSeparatedStems: boolean;
@@ -390,9 +392,11 @@ export async function createProjectFromFile(params: {
     sampleRate: params.sampleRate,
     numberOfChannels: params.numberOfChannels,
     detectedKey: params.detectedKey,
+    backingLevel: 1.0,
     vocalLevel: 1.0,
     semitones: 0,
     cents: 0,
+    speedPercent: 100,
     loopStart: null,
     loopEnd: null,
     hasSeparatedStems: false,
@@ -428,9 +432,11 @@ export async function updateProjectMeta(
       | 'name'
       | 'folderId'
       | 'detectedKey'
+      | 'backingLevel'
       | 'vocalLevel'
       | 'semitones'
       | 'cents'
+      | 'speedPercent'
       | 'loopStart'
       | 'loopEnd'
       | 'stemsSwapped'

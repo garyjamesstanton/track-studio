@@ -234,39 +234,83 @@
           </div>
         </section>
 
-        <!-- Vocal Level Card -->
+        <!-- Stem Volumes Card -->
         <section id="vocalCard" class="card control-card">
           <div class="card-title-row">
-            <h2>Vocal Level</h2>
-            <span id="vocalPercentLabel" class="big-value">100%</span>
+            <h2>Stem Volumes</h2>
+            <button id="resetVolumesBtn" class="btn btn-ghost btn-sm" type="button">Reset Levels</button>
           </div>
 
-          <p id="vocalNotReadyHint" class="helper-text">
-            Run <strong>Strip Vocals (AI)</strong> above to fade vocals out while keeping the backing instruments clean.
-          </p>
+          <!-- Vocals Volume -->
+          <div class="stem-block">
+            <div class="stem-row-header">
+              <div class="stem-title-group">
+                <span class="stem-label">Vocals</span>
+                <span id="vocalAutoGainPill" class="auto-gain-pill hidden" title="Automatic volume compensation for pitch-shifted vocals">Auto +0.0 dB</span>
+              </div>
+              <span id="vocalPercentLabel" class="big-value">100%</span>
+            </div>
 
-          <input
-            id="vocalSlider"
-            class="big-slider"
-            type="range"
-            min="0"
-            max="100"
-            step="1"
-            value="100"
-            disabled
-            aria-label="Vocal level percentage"
-          />
+            <p id="vocalNotReadyHint" class="helper-text">
+              Run <strong>Strip Vocals (AI)</strong> above to adjust vocals independently from the backing track.
+            </p>
 
-          <div class="preset-row">
-            <button id="presetNoVocals" class="btn btn-secondary preset-btn" type="button" disabled>
-              No Vocals (0%)
-            </button>
-            <button id="presetGuide" class="btn btn-secondary preset-btn" type="button" disabled>
-              Guide (15%)
-            </button>
-            <button id="presetOriginal" class="btn btn-secondary preset-btn" type="button" disabled>
-              Original (100%)
-            </button>
+            <input
+              id="vocalSlider"
+              class="big-slider"
+              type="range"
+              min="0"
+              max="150"
+              step="1"
+              value="100"
+              disabled
+              aria-label="Vocal volume percentage"
+            />
+
+            <div class="preset-row">
+              <button id="presetNoVocals" class="btn btn-secondary preset-btn" type="button" disabled>
+                No Vocals (0%)
+              </button>
+              <button id="presetGuide" class="btn btn-secondary preset-btn" type="button" disabled>
+                Guide (15%)
+              </button>
+              <button id="presetOriginal" class="btn btn-secondary preset-btn" type="button" disabled>
+                Original (100%)
+              </button>
+            </div>
+          </div>
+
+          <div class="stem-divider" aria-hidden="true"></div>
+
+          <!-- Backing Track Volume -->
+          <div class="stem-block">
+            <div class="stem-row-header">
+              <span id="backingStemLabel" class="stem-label">Backing Track</span>
+              <span id="backingPercentLabel" class="big-value">100%</span>
+            </div>
+
+            <input
+              id="backingSlider"
+              class="big-slider"
+              type="range"
+              min="0"
+              max="150"
+              step="1"
+              value="100"
+              aria-label="Backing track volume percentage"
+            />
+
+            <div class="preset-row">
+              <button id="presetBackingMute" class="btn btn-secondary preset-btn" type="button">
+                Mute (0%)
+              </button>
+              <button id="presetBackingHalf" class="btn btn-secondary preset-btn" type="button">
+                Half (50%)
+              </button>
+              <button id="presetBackingOriginal" class="btn btn-secondary preset-btn" type="button">
+                Original (100%)
+              </button>
+            </div>
           </div>
         </section>
 
@@ -346,12 +390,52 @@
           </div>
         </section>
 
+        <!-- Speed & Tempo Card -->
+        <section id="speedCard" class="card control-card">
+          <div class="card-title-row">
+            <h2>Speed &amp; Tempo</h2>
+            <button id="resetSpeedBtn" class="btn btn-ghost btn-sm" type="button">Reset Speed</button>
+          </div>
+
+          <!-- Coarse Speed Stepper (±5%) -->
+          <div class="pitch-stepper">
+            <button id="speedDownBtn" class="btn btn-secondary pitch-step-btn speed-step-btn" type="button" aria-label="Decrease speed by 5 percent">
+              −5%
+            </button>
+            <div class="pitch-readout">
+              <div id="speedValue" class="semitone-value">100%</div>
+              <div id="speedHint" class="semitone-hint">1.00× • Original speed</div>
+            </div>
+            <button id="speedUpBtn" class="btn btn-secondary pitch-step-btn speed-step-btn" type="button" aria-label="Increase speed by 5 percent">
+              +5%
+            </button>
+          </div>
+
+          <!-- Fine-Tune Speed Slider (±1% steps) -->
+          <div class="fine-tune-row">
+            <div class="fine-tune-header">
+              <label for="speedFineSlider">Fine-Tune Speed (±1%)</label>
+              <span id="speedFineValue">0%</span>
+            </div>
+            <input
+              id="speedFineSlider"
+              class="big-slider"
+              type="range"
+              min="-5"
+              max="5"
+              step="1"
+              value="0"
+              aria-label="Fine tune playback speed in 1 percent steps"
+            />
+          </div>
+        </section>
+
         <!-- Save / Export Card -->
         <section id="exportCard" class="card export-card">
           <div class="export-info">
             <h2>Export Audio File</h2>
             <p id="exportSummary" class="helper-text">
-              Downloads a finished track with your current vocal level and pitch shift.
+              Downloads a finished track with your current stem volumes, pitch shift, and speed.
             </p>
           </div>
           <button id="saveTrackBtn" class="btn btn-success btn-large" type="button">
@@ -412,6 +496,14 @@
 
             <label class="toggle-row">
               <span>
+                <strong>Show Speed &amp; Tempo Controls</strong>
+                <small>Slow down or speed up tracks with coarse and fine controls without changing pitch</small>
+              </span>
+              <input id="settingShowSpeed" type="checkbox" />
+            </label>
+
+            <label class="toggle-row">
+              <span>
                 <strong>Show A/B Loop Controls</strong>
                 <small>Loop a specific section while practicing</small>
               </span>
@@ -448,6 +540,14 @@
                 <small>Keeps singing voices natural when shifting pitch (backing instruments always stay clean &amp; unwarped)</small>
               </span>
               <input id="settingFormantComp" type="checkbox" />
+            </label>
+
+            <label class="toggle-row">
+              <span>
+                <strong>Auto-Level Shifted Vocals</strong>
+                <small>Automatically matches vocal loudness to the original when pitch or speed is changed</small>
+              </span>
+              <input id="settingAutoLevelVocals" type="checkbox" />
             </label>
           </div>
 
