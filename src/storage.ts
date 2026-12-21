@@ -9,6 +9,12 @@ export interface FolderRecord {
   updatedAt: number;
 }
 
+export interface SeparationCheckpointSummary {
+  modelId: AiModelId;
+  completedChunks: number;
+  totalChunks: number;
+}
+
 export interface ProjectRecord {
   id: string;
   name: string;
@@ -26,10 +32,37 @@ export interface ProjectRecord {
   hasSeparatedStems: boolean;
   aiModelId: AiModelId | null;
   stemsSwapped: boolean;
+  separationCheckpoint?: SeparationCheckpointSummary | null;
   storageBytes: number;
   createdAt: number;
   updatedAt: number;
 }
+
+export interface SeparationCheckpointMeta {
+  key: string; // "meta:" + projectId
+  projectId: string;
+  kind: 'meta';
+  modelId: AiModelId;
+  totalChunks: number;
+  completedChunks: number;
+  chunkSize: number;
+  stepSize: number;
+  paddedLength: number;
+  originalSamples: number;
+  trim: number;
+  updatedAt: number;
+}
+
+export interface SeparationCheckpointChunk {
+  key: string; // "chunk:" + projectId + ":" + chunkIndex
+  projectId: string;
+  kind: 'chunk';
+  chunkIndex: number;
+  scale: number;
+  blob: Blob;
+}
+
+type CheckpointRecord = SeparationCheckpointMeta | SeparationCheckpointChunk;
 
 interface OriginalBlobRecord {
   key: string;
@@ -69,10 +102,11 @@ export interface LibraryStorageStats {
 }
 
 const DB_NAME = 'track_studio_library_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_FOLDERS = 'folders';
 const STORE_PROJECTS = 'projects';
 const STORE_BLOBS = 'audio_blobs';
+const STORE_CHECKPOINTS = 'separation_checkpoints';
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 let persistRequested = false;
@@ -136,6 +170,10 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_BLOBS)) {
         const blobStore = db.createObjectStore(STORE_BLOBS, { keyPath: 'key' });
         blobStore.createIndex('by_project', 'projectId', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_CHECKPOINTS)) {
+        const cpStore = db.createObjectStore(STORE_CHECKPOINTS, { keyPath: 'key' });
+        cpStore.createIndex('by_project', 'projectId', { unique: false });
       }
     };
     req.onsuccess = () => {
@@ -464,6 +502,7 @@ export async function saveProjectStems(params: {
     aiModelId: params.aiModelId ?? existing.aiModelId,
     vocalLevel: params.vocalLevel,
     stemsSwapped: params.stemsSwapped ?? existing.stemsSwapped,
+    separationCheckpoint: null,
     storageBytes: origSize + instRecord.blob.size + vocRecord.blob.size,
     updatedAt: Date.now(),
   };
@@ -524,14 +563,171 @@ export async function loadProjectAudio(
 
 export async function deleteProject(id: string): Promise<void> {
   const db = await openDb();
-  const tx = db.transaction([STORE_PROJECTS, STORE_BLOBS], 'readwrite');
+  const tx = db.transaction([STORE_PROJECTS, STORE_BLOBS, STORE_CHECKPOINTS], 'readwrite');
   const projectStore = tx.objectStore(STORE_PROJECTS);
   const blobStore = tx.objectStore(STORE_BLOBS);
+  const cpStore = tx.objectStore(STORE_CHECKPOINTS);
 
   projectStore.delete(id);
   blobStore.delete(originalBlobKey(id));
   blobStore.delete(instrumentalBlobKey(id));
   blobStore.delete(vocalsBlobKey(id));
+
+  const cpKeys = (await reqToPromise(cpStore.index('by_project').getAllKeys(id))) as IDBValidKey[];
+  for (const key of cpKeys) {
+    cpStore.delete(key);
+  }
+
+  await txDone(tx);
+}
+
+// ---------------- Resumable Separation Checkpoints ----------------
+
+function checkpointMetaKey(projectId: string): string {
+  return `meta:${projectId}`;
+}
+
+function checkpointChunkKey(projectId: string, chunkIndex: number): string {
+  return `chunk:${projectId}:${chunkIndex}`;
+}
+
+function encodeFloat32ChunkToBlob(data: Float32Array): { blob: Blob; scale: number } {
+  let maxAbs = 0;
+  for (let i = 0; i < data.length; i++) {
+    const a = Math.abs(data[i]);
+    if (a > maxAbs) maxAbs = a;
+  }
+  const scale = maxAbs > 1e-7 ? maxAbs : 1;
+  const inv = 32767 / scale;
+  const pcm = new Int16Array(data.length);
+  for (let i = 0; i < data.length; i++) {
+    const v = Math.round(data[i] * inv);
+    pcm[i] = v < -32767 ? -32767 : v > 32767 ? 32767 : v;
+  }
+  return {
+    blob: new Blob([pcm.buffer], { type: 'application/octet-stream' }),
+    scale,
+  };
+}
+
+export async function decodeCheckpointChunkBlob(blob: Blob, scale: number): Promise<Float32Array> {
+  const buf = await blob.arrayBuffer();
+  const pcm = new Int16Array(buf);
+  const out = new Float32Array(pcm.length);
+  const factor = scale / 32767;
+  for (let i = 0; i < pcm.length; i++) {
+    out[i] = pcm[i] * factor;
+  }
+  return out;
+}
+
+export async function loadSeparationCheckpoint(projectId: string): Promise<{
+  meta: SeparationCheckpointMeta | null;
+  chunks: Map<number, SeparationCheckpointChunk>;
+}> {
+  const db = await openDb();
+  const tx = db.transaction(STORE_CHECKPOINTS, 'readonly');
+  const records = (await reqToPromise(
+    tx.objectStore(STORE_CHECKPOINTS).index('by_project').getAll(projectId)
+  )) as CheckpointRecord[];
+
+  let meta: SeparationCheckpointMeta | null = null;
+  const chunks = new Map<number, SeparationCheckpointChunk>();
+  for (const rec of records) {
+    if (rec.kind === 'meta') {
+      meta = rec;
+    } else if (rec.kind === 'chunk') {
+      chunks.set(rec.chunkIndex, rec);
+    }
+  }
+  return { meta, chunks };
+}
+
+export async function saveSeparationCheckpointChunk(params: {
+  projectId: string;
+  modelId: AiModelId;
+  chunkIndex: number;
+  completedChunks: number;
+  totalChunks: number;
+  chunkSize: number;
+  stepSize: number;
+  paddedLength: number;
+  originalSamples: number;
+  trim: number;
+  chunkOutput: Float32Array;
+}): Promise<void> {
+  void requestPersistentStorage();
+  const { blob, scale } = encodeFloat32ChunkToBlob(params.chunkOutput);
+  const now = Date.now();
+
+  const metaRec: SeparationCheckpointMeta = {
+    key: checkpointMetaKey(params.projectId),
+    projectId: params.projectId,
+    kind: 'meta',
+    modelId: params.modelId,
+    totalChunks: params.totalChunks,
+    completedChunks: params.completedChunks,
+    chunkSize: params.chunkSize,
+    stepSize: params.stepSize,
+    paddedLength: params.paddedLength,
+    originalSamples: params.originalSamples,
+    trim: params.trim,
+    updatedAt: now,
+  };
+
+  const chunkRec: SeparationCheckpointChunk = {
+    key: checkpointChunkKey(params.projectId, params.chunkIndex),
+    projectId: params.projectId,
+    kind: 'chunk',
+    chunkIndex: params.chunkIndex,
+    scale,
+    blob,
+  };
+
+  const db = await openDb();
+  const tx = db.transaction([STORE_CHECKPOINTS, STORE_PROJECTS], 'readwrite');
+  const cpStore = tx.objectStore(STORE_CHECKPOINTS);
+  const projectStore = tx.objectStore(STORE_PROJECTS);
+
+  cpStore.put(metaRec);
+  cpStore.put(chunkRec);
+
+  const proj = (await reqToPromise(projectStore.get(params.projectId))) as ProjectRecord | undefined;
+  if (proj) {
+    projectStore.put({
+      ...proj,
+      separationCheckpoint: {
+        modelId: params.modelId,
+        completedChunks: params.completedChunks,
+        totalChunks: params.totalChunks,
+      },
+      updatedAt: now,
+    });
+  }
+
+  await txDone(tx);
+}
+
+export async function clearSeparationCheckpoint(projectId: string): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction([STORE_CHECKPOINTS, STORE_PROJECTS], 'readwrite');
+  const cpStore = tx.objectStore(STORE_CHECKPOINTS);
+  const projectStore = tx.objectStore(STORE_PROJECTS);
+
+  const keys = (await reqToPromise(cpStore.index('by_project').getAllKeys(projectId))) as IDBValidKey[];
+  for (const key of keys) {
+    cpStore.delete(key);
+  }
+
+  const proj = (await reqToPromise(projectStore.get(projectId))) as ProjectRecord | undefined;
+  if (proj && proj.separationCheckpoint) {
+    projectStore.put({
+      ...proj,
+      separationCheckpoint: null,
+      updatedAt: Date.now(),
+    });
+  }
+
   await txDone(tx);
 }
 

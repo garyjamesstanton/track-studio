@@ -38,6 +38,24 @@
       <main class="main-content">
         <input id="fileInput" type="file" accept="audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac" hidden />
 
+        <!-- Live Background Separation Banner (visible when browsing library or another project) -->
+        <section id="bgJobBanner" class="card bg-job-banner hidden" aria-live="polite">
+          <div class="bg-job-top">
+            <div class="bg-job-info">
+              <span id="bgJobBadge" class="badge badge-working">Separating 0%</span>
+              <span id="bgJobTitle" class="bg-job-title">Separating…</span>
+            </div>
+            <button id="bgJobViewBtn" class="btn btn-secondary btn-sm" type="button">View</button>
+          </div>
+          <div class="progress-meta-row" style="margin-top: 8px;">
+            <span id="bgJobDetail" class="progress-detail"></span>
+            <span id="bgJobMeta" class="progress-meta"></span>
+          </div>
+          <div class="progress-track">
+            <div id="bgJobProgressBar" class="progress-bar active-shimmer"></div>
+          </div>
+        </section>
+
         <!-- Home Screen: Projects & Folders Library -->
         <section id="homeView" class="library-view" aria-label="Projects Library">
           <div class="library-toolbar">
@@ -143,6 +161,9 @@
               </div>
               <div class="ai-buttons">
                 <button id="runAiBtn" class="btn btn-secondary btn-sm" type="button">Strip Vocals (AI)</button>
+                <button id="restartAiBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Discard saved checkpoint and start from scratch">
+                  Start Over
+                </button>
                 <button id="swapStemsBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Swap vocal and backing stems if reversed">
                   Swap Stems
                 </button>

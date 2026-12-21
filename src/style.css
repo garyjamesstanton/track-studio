@@ -294,6 +294,39 @@ html, body {
   color: #fca5a5;
 }
 
+.badge-warn {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fde68a;
+}
+
+/* Background Separation Banner */
+.bg-job-banner {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(30, 41, 59, 0.96);
+  padding: 14px 16px;
+}
+
+.bg-job-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.bg-job-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.bg-job-title {
+  font-weight: 700;
+  font-size: 0.95rem;
+  word-break: break-word;
+}
+
 .progress-wrap {
   margin-top: 12px;
 }

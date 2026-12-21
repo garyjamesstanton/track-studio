@@ -1,10 +1,17 @@
 import {
+  AudioUtils,
   createSeparator,
   MODEL_REGISTRY,
   SeparationStage,
   type SeparationProgress as LibSeparationProgress,
 } from 'web-audio-separation';
 import type { AiModelId } from './settings';
+import {
+  clearSeparationCheckpoint,
+  decodeCheckpointChunkBlob,
+  loadSeparationCheckpoint,
+  saveSeparationCheckpointChunk,
+} from './storage';
 
 export interface SeparationResult {
   instrumental: AudioBuffer;
@@ -19,6 +26,20 @@ export interface SeparationProgress {
   percent: number | null;
   /** Optional secondary line such as MB downloaded or chunk count + ETA */
   detail?: string;
+  /** Current chunk count when demixing */
+  completedChunks?: number;
+  totalChunks?: number;
+}
+
+export interface SeparateAudioOptions {
+  file: File;
+  modelId: AiModelId;
+  audioCtx: AudioContext;
+  projectId?: string | null;
+  /** When false, clears any existing partial checkpoint and starts from chunk 1. Default true. */
+  resumeFromCheckpoint?: boolean;
+  durationSeconds?: number;
+  onProgress?: (progress: SeparationProgress) => void;
 }
 
 const MODEL_CACHE_NAME = 'web-demix2-models';
@@ -45,6 +66,59 @@ async function detectWebGpuAvailable(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+interface WakeLockSentinelLike {
+  released?: boolean;
+  release: () => Promise<void>;
+}
+
+/**
+ * Acquires a Screen Wake Lock while AI separation is running so mobile devices
+ * don't sleep and suspend the tab mid-run. Automatically re-acquires when returning
+ * to the tab and releases cleanly on finish.
+ */
+async function acquireWakeLockController(): Promise<{ release: () => void; active: boolean }> {
+  const nav = navigator as Navigator & {
+    wakeLock?: { request: (type: 'screen') => Promise<WakeLockSentinelLike> };
+  };
+  if (typeof navigator === 'undefined' || !nav.wakeLock) {
+    return { release: () => {}, active: false };
+  }
+
+  let sentinel: WakeLockSentinelLike | null = null;
+  let stopped = false;
+
+  const tryAcquire = async (): Promise<boolean> => {
+    if (stopped || document.visibilityState !== 'visible') return false;
+    try {
+      sentinel = await nav.wakeLock!.request('screen');
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const onVisibilityChange = () => {
+    if (!stopped && document.visibilityState === 'visible') {
+      void tryAcquire();
+    }
+  };
+
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  const active = await tryAcquire();
+
+  return {
+    active,
+    release: () => {
+      stopped = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (sentinel && !sentinel.released) {
+        void sentinel.release().catch(() => {});
+      }
+      sentinel = null;
+    },
+  };
 }
 
 /**
@@ -169,6 +243,78 @@ async function ensureModelCachedWithProgress(
   return true;
 }
 
+// ---------------- Audio Math Helpers (matching MDXSeparator) ----------------
+
+function peakAmplitude(channels: Float32Array[]): number {
+  let max = 0;
+  for (const ch of channels) {
+    for (let i = 0; i < ch.length; i++) {
+      const v = Math.abs(ch[i]);
+      if (v > max) max = v;
+    }
+  }
+  return max;
+}
+
+function scaleChannels(channels: Float32Array[], factor: number): Float32Array[] {
+  return channels.map((ch) => {
+    const out = new Float32Array(ch.length);
+    for (let i = 0; i < ch.length; i++) {
+      out[i] = ch[i] * factor;
+    }
+    return out;
+  });
+}
+
+function subtractStem(mix: Float32Array[], primary: Float32Array[], compensate: number): Float32Array[] {
+  const numCh = Math.max(mix.length, primary.length);
+  const len = Math.max(mix[0]?.length ?? 0, primary[0]?.length ?? 0);
+  const out: Float32Array[] = [];
+  for (let c = 0; c < numCh; c++) {
+    const m = mix[c];
+    const p = primary[c];
+    const dst = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      const mv = m && i < m.length ? m[i] : 0;
+      const pv = p && i < p.length ? p[i] : 0;
+      dst[i] = mv - pv * compensate;
+    }
+    out.push(dst);
+  }
+  return out;
+}
+
+function normalizeWave(channels: Float32Array[], maxPeak = 0.9, minPeak = 0.6): Float32Array[] {
+  const peak = peakAmplitude(channels);
+  let gain = 1;
+  if (peak > maxPeak) {
+    gain = maxPeak / peak;
+  } else if (peak < minPeak && peak > 0) {
+    gain = minPeak / peak;
+  }
+  return scaleChannels(channels, gain);
+}
+
+function hannWindow(size: number): Float32Array {
+  const parity = 1 - (size % 2);
+  const win = new Float32Array(size);
+  for (let i = 0; i < size; i++) {
+    win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (size + parity - 1));
+  }
+  return win;
+}
+
+function channelsToAudioBuffer(channels: Float32Array[], sampleRate: number): AudioBuffer {
+  const numCh = Math.min(2, channels.length);
+  const len = channels[0]?.length ?? 0;
+  const buf = new AudioBuffer({ length: len, numberOfChannels: numCh, sampleRate });
+  for (let c = 0; c < numCh; c++) {
+    const dest = buf.getChannelData(c);
+    dest.set(channels[c]);
+  }
+  return buf;
+}
+
 /**
  * Estimates low-frequency (<180 Hz) energy using a simple 1-pole low-pass filter.
  * Instrumental tracks consistently carry much stronger sub-bass energy (kick + bass)
@@ -183,7 +329,6 @@ function measureLowBassEnergy(buffer: AudioBuffer): number {
   let lp = 0;
   let lowEnergy = 0;
   let totalEnergy = 0;
-  // Subsample stride for speed on long tracks
   const step = Math.max(1, Math.floor(ch.length / 400_000));
   for (let i = 0; i < ch.length; i += step) {
     const x = ch[i];
@@ -200,162 +345,403 @@ async function decodeBlobUrl(audioCtx: AudioContext, url: string): Promise<Audio
   return audioCtx.decodeAudioData(arrayBuf);
 }
 
+function assignStems(
+  bufA: AudioBuffer,
+  bufB: AudioBuffer,
+  modelId: AiModelId
+): { instrumental: AudioBuffer; vocals: AudioBuffer } {
+  const bassA = measureLowBassEnergy(bufA);
+  const bassB = measureLowBassEnergy(bufB);
+
+  if (Math.abs(bassA - bassB) > 0.015) {
+    return bassA >= bassB
+      ? { instrumental: bufA, vocals: bufB }
+      : { instrumental: bufB, vocals: bufA };
+  }
+
+  // Fallback to model primary stem convention:
+  // UVR_MDXNET_KARA_2 primary = Instrumental; Voc_FT / Kim_Vocal_2 primary = Vocals
+  if (modelId === 'UVR_MDXNET_KARA_2') {
+    return { instrumental: bufA, vocals: bufB };
+  }
+  return { vocals: bufA, instrumental: bufB };
+}
+
+interface MdxInternalAccess {
+  nFft: number;
+  hopLength: number;
+  segmentSize: number;
+  overlap: number;
+  compensate: number;
+  sampleRate: number;
+  runModel?: (
+    batchData: Float32Array,
+    batchSize: number,
+    chunkSize: number,
+    isMatchMix: boolean
+  ) => Promise<Float32Array>;
+}
+
 /**
- * Runs 100% local in-browser AI vocal separation using web-audio-separation (MDX-Net + ONNX Runtime Web).
- * Models are downloaded once from Hugging Face and cached automatically in browser CacheStorage.
+ * Runs 100% local in-browser AI vocal separation using web-audio-separation (MDX-Net + ONNX Runtime Web),
+ * with per-chunk IndexedDB checkpointing so long mobile runs resume cleanly if interrupted,
+ * plus Screen Wake Lock to keep the device awake while processing.
  */
-export async function separateAudioLocally(
-  file: File,
-  modelId: AiModelId,
-  audioCtx: AudioContext,
-  onProgress?: (progress: SeparationProgress) => void,
-  durationSeconds?: number
-): Promise<SeparationResult> {
-  const hasWebGpu = await detectWebGpuAvailable();
-  const executionProviders: ('webgpu' | 'wasm')[] = hasWebGpu ? ['webgpu', 'wasm'] : ['wasm'];
-  const backendLabel = hasWebGpu
-    ? 'WebGPU'
-    : typeof SharedArrayBuffer !== 'undefined' && self.crossOriginIsolated
-      ? 'Multi-threaded CPU WASM'
-      : 'CPU WASM';
+export async function separateAudioLocally(options: SeparateAudioOptions): Promise<SeparationResult> {
+  const {
+    file,
+    modelId,
+    audioCtx,
+    projectId = null,
+    resumeFromCheckpoint = true,
+    durationSeconds,
+    onProgress,
+  } = options;
 
-  const modelDef = MODEL_REGISTRY[modelId];
-  const downloadedNow = await ensureModelCachedWithProgress(modelDef.downloadUrl, modelId, onProgress);
+  const wakeLock = await acquireWakeLockController();
 
-  const initPercent = downloadedNow ? 16 : 4;
-  const demixStartPercent = downloadedNow ? 18 : 8;
-  const demixEndPercent = 95;
+  try {
+    const hasWebGpu = await detectWebGpuAvailable();
+    const executionProviders: ('webgpu' | 'wasm')[] = hasWebGpu ? ['webgpu', 'wasm'] : ['wasm'];
+    const backendLabel = hasWebGpu
+      ? 'WebGPU'
+      : typeof SharedArrayBuffer !== 'undefined' && self.crossOriginIsolated
+        ? 'Multi-threaded CPU WASM'
+        : 'CPU WASM';
 
-  onProgress?.({
-    stage: 'initializing',
-    message: `Starting AI engine (${backendLabel})…`,
-    percent: initPercent,
-    detail: downloadedNow
-      ? 'Initializing ONNX Runtime (first run also loads WASM engine)'
-      : 'Using cached AI model',
-  });
+    if (projectId && !resumeFromCheckpoint) {
+      try {
+        await clearSeparationCheckpoint(projectId);
+      } catch {
+        // Ignore checkpoint clear errors
+      }
+    }
 
-  let demixStartedAt = 0;
-  const estimatedChunks =
-    durationSeconds && durationSeconds > 0 ? Math.max(1, Math.ceil(durationSeconds / 4.44)) : null;
+    const modelDef = MODEL_REGISTRY[modelId];
+    const downloadedNow = await ensureModelCachedWithProgress(modelDef.downloadUrl, modelId, onProgress);
 
-  const separator = createSeparator(modelId, {
-    common: {
-      logLevel: 'warn',
-      onProgress: (libProg: LibSeparationProgress) => {
-        if (libProg.stage === SeparationStage.Demixing) {
-          const chunk = libProg.chunk ?? 0;
-          const total = libProg.totalChunks ?? estimatedChunks ?? 0;
-          const frac = Math.max(0, Math.min(1, libProg.fraction));
+    const initPercent = downloadedNow ? 16 : 4;
+    const demixStartPercent = downloadedNow ? 18 : 8;
+    const demixEndPercent = 96;
+
+    onProgress?.({
+      stage: 'initializing',
+      message: `Starting AI engine (${backendLabel})…`,
+      percent: initPercent,
+      detail: downloadedNow
+        ? 'Initializing ONNX Runtime (first run also loads WASM engine)'
+        : 'Using cached AI model',
+    });
+
+    let fallbackDemixStartedAt = 0;
+    const estimatedChunks =
+      durationSeconds && durationSeconds > 0 ? Math.max(1, Math.ceil(durationSeconds / 4.44)) : null;
+
+    const separator = createSeparator(modelId, {
+      common: {
+        logLevel: 'warn',
+        onProgress: (libProg: LibSeparationProgress) => {
+          if (libProg.stage === SeparationStage.Demixing) {
+            const chunk = libProg.chunk ?? 0;
+            const total = libProg.totalChunks ?? estimatedChunks ?? 0;
+            const frac = Math.max(0, Math.min(1, libProg.fraction));
+            const pct = Math.round(demixStartPercent + frac * (demixEndPercent - demixStartPercent));
+
+            let etaStr = '';
+            if (chunk > 0 && total > chunk && fallbackDemixStartedAt > 0) {
+              const elapsedSec = (performance.now() - fallbackDemixStartedAt) / 1000;
+              etaStr = ` • ${formatEta((elapsedSec / chunk) * (total - chunk))}`;
+            }
+
+            onProgress?.({
+              stage: 'separating',
+              message: `Separating vocals (${backendLabel})…`,
+              percent: pct,
+              detail: total > 0 ? `Chunk ${chunk} of ${total}${etaStr}` : `${Math.round(frac * 100)}%`,
+              completedChunks: chunk,
+              totalChunks: total,
+            });
+          } else if (libProg.stage === SeparationStage.WritingOutput) {
+            const pct = Math.round(97 + Math.max(0, Math.min(1, libProg.fraction)) * 2);
+            onProgress?.({
+              stage: 'writing-output',
+              message: 'Building separated audio stems…',
+              percent: pct,
+              detail: 'Mixing instrumental & vocal tracks',
+            });
+          }
+        },
+      },
+      mdx: {
+        segmentSize: 256,
+        overlap: 0.25,
+        batchSize: 1,
+        hopLength: 1024,
+        executionProviders,
+      },
+    });
+
+    await separator.loadModel();
+
+    const sepInternal = separator as unknown as MdxInternalAccess;
+    const sourceObjectUrl = URL.createObjectURL(file);
+
+    try {
+      // Resumable per-chunk demix path (matches MDXSeparator.separate() bit-for-bit)
+      if (typeof sepInternal.runModel === 'function') {
+        const sampleRate = sepInternal.sampleRate || 44100;
+        const nFft = sepInternal.nFft || modelDef.modelData.mdx_n_fft_scale_set;
+        const hopLength = sepInternal.hopLength || 1024;
+        const segmentSize = sepInternal.segmentSize || 256;
+        const overlap = sepInternal.overlap ?? 0.25;
+        const compensate = sepInternal.compensate || modelDef.modelData.compensate || 1;
+
+        const rawAudio = await AudioUtils.loadAudioFile(sourceObjectUrl, sampleRate);
+        const mix = await separator.prepareMix(rawAudio);
+        const origPeak = peakAmplitude(mix);
+        const normMix = await separator.normalize(mix, 0.9, 0.6);
+
+        const trim = Math.floor(nFft / 2);
+        const chunkSize = hopLength * (segmentSize - 1);
+        const genSize = chunkSize - 2 * trim;
+        const origSamples = normMix[0].length;
+        const padRight = genSize + trim - (origSamples % genSize);
+        const paddedLength = trim + origSamples + padRight;
+
+        const paddedMix = new Float32Array(2 * paddedLength);
+        for (let ch = 0; ch < 2; ch++) {
+          paddedMix.set(normMix[ch], ch * paddedLength + trim);
+        }
+
+        const stepSize = Math.floor((1 - overlap) * chunkSize);
+        const effectiveLen = paddedLength - chunkSize;
+
+        const chunkDefs: Array<{ index: number; start: number; actualChunkSize: number }> = [];
+        for (let start = 0; start <= effectiveLen && start < paddedLength; start += stepSize) {
+          const end = Math.min(start + chunkSize, paddedLength);
+          const actualChunkSize = end - start;
+          if (actualChunkSize < nFft) break;
+          chunkDefs.push({ index: chunkDefs.length, start, actualChunkSize });
+        }
+        const totalChunks = Math.max(1, chunkDefs.length);
+
+        const accum = [new Float32Array(paddedLength), new Float32Array(paddedLength)];
+        const divider = new Float32Array(paddedLength);
+        const windowCache = new Map<number, Float32Array>();
+        const getWin = (len: number) => {
+          let w = windowCache.get(len);
+          if (!w) {
+            w = overlap === 0 ? new Float32Array(len).fill(1) : hannWindow(len);
+            windowCache.set(len, w);
+          }
+          return w;
+        };
+
+        const overlapAddChunk = (chunkOut: Float32Array, start: number, actualChunkSize: number) => {
+          const win = getWin(actualChunkSize);
+          for (let ch = 0; ch < 2; ch++) {
+            const srcOffset = ch * chunkSize;
+            const dst = accum[ch];
+            for (let i = 0; i < actualChunkSize; i++) {
+              dst[start + i] += chunkOut[srcOffset + i] * win[i];
+            }
+          }
+          for (let i = 0; i < actualChunkSize; i++) {
+            divider[start + i] += win[i];
+          }
+        };
+
+        // Check for matching saved checkpoint in IndexedDB
+        const completedSet = new Set<number>();
+        if (projectId && resumeFromCheckpoint) {
+          try {
+            const saved = await loadSeparationCheckpoint(projectId);
+            const m = saved.meta;
+            const compatible =
+              m !== null &&
+              m.modelId === modelId &&
+              m.totalChunks === totalChunks &&
+              m.chunkSize === chunkSize &&
+              m.paddedLength === paddedLength &&
+              m.originalSamples === origSamples;
+
+            if (compatible && saved.chunks.size > 0) {
+              for (const def of chunkDefs) {
+                const rec = saved.chunks.get(def.index);
+                if (rec) {
+                  const decoded = await decodeCheckpointChunkBlob(rec.blob, rec.scale);
+                  overlapAddChunk(decoded, def.start, def.actualChunkSize);
+                  completedSet.add(def.index);
+                }
+              }
+            } else if (m !== null) {
+              // Stale or different-model checkpoint; clear it cleanly
+              await clearSeparationCheckpoint(projectId);
+            }
+          } catch (cpErr) {
+            console.warn('Could not load separation checkpoint:', cpErr);
+          }
+        }
+
+        const initialCompleted = completedSet.size;
+        const startFrac = initialCompleted / totalChunks;
+        const startPct = Math.round(demixStartPercent + startFrac * (demixEndPercent - demixStartPercent));
+
+        onProgress?.({
+          stage: 'separating',
+          message: `Separating vocals (${backendLabel})…`,
+          percent: startPct,
+          detail:
+            initialCompleted > 0
+              ? `Resumed at chunk ${initialCompleted} of ${totalChunks} — continuing…`
+              : `Processing chunk 1 of ${totalChunks} (saved after each chunk)…`,
+          completedChunks: initialCompleted,
+          totalChunks,
+        });
+
+        let sessionCompleted = 0;
+        let completedTotal = initialCompleted;
+        const sessionStartMs = performance.now();
+        const chunkInput = new Float32Array(2 * chunkSize);
+
+        for (const def of chunkDefs) {
+          if (completedSet.has(def.index)) continue;
+
+          chunkInput.fill(0);
+          for (let ch = 0; ch < 2; ch++) {
+            const srcStart = ch * paddedLength + def.start;
+            chunkInput.set(
+              paddedMix.subarray(srcStart, srcStart + def.actualChunkSize),
+              ch * chunkSize
+            );
+          }
+
+          const chunkOut = await sepInternal.runModel(chunkInput, 1, chunkSize, false);
+          overlapAddChunk(chunkOut, def.start, def.actualChunkSize);
+          sessionCompleted++;
+          completedTotal++;
+
+          // Save checkpoint for this chunk so closing/reloading resumes here
+          if (projectId) {
+            try {
+              await saveSeparationCheckpointChunk({
+                projectId,
+                modelId,
+                chunkIndex: def.index,
+                completedChunks: completedTotal,
+                totalChunks,
+                chunkSize,
+                stepSize,
+                paddedLength,
+                originalSamples: origSamples,
+                trim,
+                chunkOutput: chunkOut,
+              });
+            } catch (cpSaveErr) {
+              console.warn('Could not save chunk checkpoint:', cpSaveErr);
+            }
+          }
+
+          const frac = Math.min(1, completedTotal / totalChunks);
           const pct = Math.round(demixStartPercent + frac * (demixEndPercent - demixStartPercent));
-
           let etaStr = '';
-          if (chunk > 0 && total > chunk && demixStartedAt > 0) {
-            const elapsedSec = (performance.now() - demixStartedAt) / 1000;
-            const secPerChunk = elapsedSec / chunk;
-            etaStr = ` • ${formatEta(secPerChunk * (total - chunk))}`;
+          if (sessionCompleted > 0 && completedTotal < totalChunks) {
+            const elapsedSec = (performance.now() - sessionStartMs) / 1000;
+            const secPerChunk = elapsedSec / sessionCompleted;
+            etaStr = ` • ${formatEta(secPerChunk * (totalChunks - completedTotal))}`;
           }
 
           onProgress?.({
             stage: 'separating',
             message: `Separating vocals (${backendLabel})…`,
             percent: pct,
-            detail: total > 0 ? `Chunk ${chunk} of ${total}${etaStr}` : `${Math.round(frac * 100)}%`,
-          });
-        } else if (libProg.stage === SeparationStage.WritingOutput) {
-          const pct = Math.round(96 + Math.max(0, Math.min(1, libProg.fraction)) * 2);
-          onProgress?.({
-            stage: 'writing-output',
-            message: 'Building separated audio stems…',
-            percent: pct,
-            detail: 'Mixing instrumental & vocal tracks',
+            detail: `Chunk ${completedTotal} of ${totalChunks}${etaStr}`,
+            completedChunks: completedTotal,
+            totalChunks,
           });
         }
-      },
-    },
-    mdx: {
-      segmentSize: 256,
-      overlap: 0.25,
-      batchSize: 1,
-      hopLength: 1024,
-      executionProviders,
-    },
-  });
 
-  await separator.loadModel();
+        onProgress?.({
+          stage: 'writing-output',
+          message: 'Building separated audio stems…',
+          percent: 98,
+          detail: 'Mixing instrumental & vocal tracks',
+        });
 
-  demixStartedAt = performance.now();
-  onProgress?.({
-    stage: 'separating',
-    message: `Separating vocals (${backendLabel})…`,
-    percent: demixStartPercent,
-    detail: estimatedChunks
-      ? `Processing chunk 1 of ~${estimatedChunks} (first chunk warms up engine)…`
-      : 'Processing first chunk…',
-  });
+        const demixed: Float32Array[] = [];
+        for (let ch = 0; ch < 2; ch++) {
+          const src = accum[ch];
+          const out = new Float32Array(origSamples);
+          for (let i = 0; i < origSamples; i++) {
+            out[i] = src[trim + i] / (divider[trim + i] + 1e-8);
+          }
+          demixed.push(out);
+        }
 
-  const sourceObjectUrl = URL.createObjectURL(file);
-  let stemUrls: string[] = [];
+        const primarySource = scaleChannels(demixed, origPeak);
+        const secondarySource = subtractStem(normMix, primarySource, compensate);
 
-  try {
-    stemUrls = await separator.separate(sourceObjectUrl);
+        const normPrimary = normalizeWave(primarySource, 0.9, 0.6);
+        const normSecondary = normalizeWave(secondarySource, 0.9, 0.6);
+
+        onProgress?.({
+          stage: 'decoding',
+          message: 'Preparing separated stems for live playback…',
+          percent: 99,
+          detail: 'Almost ready',
+        });
+
+        const primaryBuf = channelsToAudioBuffer(normPrimary, sampleRate);
+        const secondaryBuf = channelsToAudioBuffer(normSecondary, sampleRate);
+        const { instrumental, vocals } = assignStems(primaryBuf, secondaryBuf, modelId);
+
+        return { instrumental, vocals, modelId };
+      }
+
+      // Fallback path if upstream library ever removes runModel
+      fallbackDemixStartedAt = performance.now();
+      onProgress?.({
+        stage: 'separating',
+        message: `Separating vocals (${backendLabel})…`,
+        percent: demixStartPercent,
+        detail: estimatedChunks
+          ? `Processing chunk 1 of ~${estimatedChunks}…`
+          : 'Processing first chunk…',
+      });
+
+      const stemUrls = await separator.separate(sourceObjectUrl);
+      if (!Array.isArray(stemUrls) || stemUrls.length < 2) {
+        throw new Error('AI separator did not return two audio stems.');
+      }
+
+      onProgress?.({
+        stage: 'decoding',
+        message: 'Preparing separated stems for live playback…',
+        percent: 99,
+        detail: 'Almost ready',
+      });
+
+      let bufA: AudioBuffer;
+      let bufB: AudioBuffer;
+      try {
+        [bufA, bufB] = await Promise.all([
+          decodeBlobUrl(audioCtx, stemUrls[0]),
+          decodeBlobUrl(audioCtx, stemUrls[1]),
+        ]);
+      } finally {
+        for (const u of stemUrls) {
+          if (u.startsWith('blob:')) URL.revokeObjectURL(u);
+        }
+      }
+
+      const { instrumental, vocals } = assignStems(bufA, bufB, modelId);
+      return { instrumental, vocals, modelId };
+    } finally {
+      URL.revokeObjectURL(sourceObjectUrl);
+    }
   } finally {
-    URL.revokeObjectURL(sourceObjectUrl);
+    wakeLock.release();
   }
-
-  if (!Array.isArray(stemUrls) || stemUrls.length < 2) {
-    throw new Error('AI separator did not return two audio stems.');
-  }
-
-  onProgress?.({
-    stage: 'decoding',
-    message: 'Preparing separated stems for live playback…',
-    percent: 99,
-    detail: 'Almost ready',
-  });
-
-  let bufA: AudioBuffer;
-  let bufB: AudioBuffer;
-  try {
-    [bufA, bufB] = await Promise.all([
-      decodeBlobUrl(audioCtx, stemUrls[0]),
-      decodeBlobUrl(audioCtx, stemUrls[1]),
-    ]);
-  } finally {
-    for (const u of stemUrls) {
-      if (u.startsWith('blob:')) URL.revokeObjectURL(u);
-    }
-  }
-
-  // Determine which stem is Instrumental vs Vocals using low-bass spectral ratio
-  // (with model primary-stem default as tie-breaker)
-  const bassA = measureLowBassEnergy(bufA);
-  const bassB = measureLowBassEnergy(bufB);
-
-  let instrumental: AudioBuffer;
-  let vocals: AudioBuffer;
-
-  if (Math.abs(bassA - bassB) > 0.015) {
-    if (bassA >= bassB) {
-      instrumental = bufA;
-      vocals = bufB;
-    } else {
-      instrumental = bufB;
-      vocals = bufA;
-    }
-  } else {
-    // Fallback to model primary stem convention:
-    // UVR_MDXNET_KARA_2 primary = Instrumental; Voc_FT / Kim_Vocal_2 primary = Vocals
-    if (modelId === 'UVR_MDXNET_KARA_2') {
-      instrumental = bufA;
-      vocals = bufB;
-    } else {
-      vocals = bufA;
-      instrumental = bufB;
-    }
-  }
-
-  return { instrumental, vocals, modelId };
 }
 
 export async function inspectModelCache(): Promise<{ count: number; entries: string[] }> {
