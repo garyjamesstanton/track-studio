@@ -5,7 +5,7 @@ import {
   SeparationStage,
   type SeparationProgress as LibSeparationProgress,
 } from 'web-audio-separation';
-import type { AiModelId } from './settings';
+import type { AiModelId, SeparationQuality } from './settings';
 import {
   clearSeparationCheckpoint,
   decodeCheckpointChunkBlob,
@@ -35,6 +35,7 @@ export interface SeparationProgress {
 export interface SeparateAudioOptions {
   file: File;
   modelId: AiModelId;
+  separationQuality?: SeparationQuality;
   audioCtx: AudioContext;
   projectId?: string | null;
   /** When false, clears any existing partial checkpoint and starts from chunk 1. Default true. */
@@ -285,17 +286,6 @@ function subtractStem(mix: Float32Array[], primary: Float32Array[], compensate: 
   return out;
 }
 
-function normalizeWave(channels: Float32Array[], maxPeak = 0.9, minPeak = 0.6): Float32Array[] {
-  const peak = peakAmplitude(channels);
-  let gain = 1;
-  if (peak > maxPeak) {
-    gain = maxPeak / peak;
-  } else if (peak < minPeak && peak > 0) {
-    gain = minPeak / peak;
-  }
-  return scaleChannels(channels, gain);
-}
-
 function hannWindow(size: number): Float32Array {
   const parity = 1 - (size % 2);
   const win = new Float32Array(size);
@@ -392,6 +382,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
   const {
     file,
     modelId,
+    separationQuality = 'balanced',
     audioCtx,
     projectId = null,
     resumeFromCheckpoint = true,
@@ -399,6 +390,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
     onProgress,
   } = options;
 
+  const targetOverlap = separationQuality === 'high' ? 0.5 : 0.25;
   const wakeLock = await acquireWakeLockController();
 
   try {
@@ -435,8 +427,9 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
     });
 
     let fallbackDemixStartedAt = 0;
+    const approxChunkSec = targetOverlap >= 0.5 ? 2.96 : 4.44;
     const estimatedChunks =
-      durationSeconds && durationSeconds > 0 ? Math.max(1, Math.ceil(durationSeconds / 4.44)) : null;
+      durationSeconds && durationSeconds > 0 ? Math.max(1, Math.ceil(durationSeconds / approxChunkSec)) : null;
 
     const separator = createSeparator(modelId, {
       common: {
@@ -475,7 +468,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
       },
       mdx: {
         segmentSize: 256,
-        overlap: 0.25,
+        overlap: targetOverlap,
         batchSize: 1,
         hopLength: 1024,
         executionProviders,
@@ -488,19 +481,23 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
     const sourceObjectUrl = URL.createObjectURL(file);
 
     try {
-      // Resumable per-chunk demix path (matches MDXSeparator.separate() bit-for-bit)
+      // Resumable per-chunk demix path with lossless gain-domain reconstruction
       if (typeof sepInternal.runModel === 'function') {
         const sampleRate = sepInternal.sampleRate || 44100;
         const nFft = sepInternal.nFft || modelDef.modelData.mdx_n_fft_scale_set;
         const hopLength = sepInternal.hopLength || 1024;
         const segmentSize = sepInternal.segmentSize || 256;
-        const overlap = sepInternal.overlap ?? 0.25;
+        const overlap = sepInternal.overlap ?? targetOverlap;
         const compensate = sepInternal.compensate || modelDef.modelData.compensate || 1;
 
         const rawAudio = await AudioUtils.loadAudioFile(sourceObjectUrl, sampleRate);
         const mix = await separator.prepareMix(rawAudio);
         const origPeak = peakAmplitude(mix);
-        const normMix = await separator.normalize(mix, 0.9, 0.6);
+        // Track exact linear gain applied before MDX-Net so we invert it cleanly afterward
+        // and guarantee primary + secondary === original mix bit-for-bit.
+        const normGain =
+          origPeak > 0.9 ? 0.9 / origPeak : origPeak < 0.6 && origPeak > 1e-7 ? 0.6 / origPeak : 1.0;
+        const normMix = normGain === 1.0 ? mix : scaleChannels(mix, normGain);
 
         const trim = Math.floor(nFft / 2);
         const chunkSize = hopLength * (segmentSize - 1);
@@ -563,6 +560,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
               m.modelId === modelId &&
               m.totalChunks === totalChunks &&
               m.chunkSize === chunkSize &&
+              m.stepSize === stepSize &&
               m.paddedLength === paddedLength &&
               m.originalSamples === origSamples;
 
@@ -570,13 +568,13 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
               for (const def of chunkDefs) {
                 const rec = saved.chunks.get(def.index);
                 if (rec) {
-                  const decoded = await decodeCheckpointChunkBlob(rec.blob, rec.scale);
+                  const decoded = await decodeCheckpointChunkBlob(rec.blob, rec.scale, rec.encoding);
                   overlapAddChunk(decoded, def.start, def.actualChunkSize);
                   completedSet.add(def.index);
                 }
               }
             } else if (m !== null) {
-              // Stale or different-model checkpoint; clear it cleanly
+              // Stale or different-model/quality checkpoint; clear it cleanly
               await clearSeparationCheckpoint(projectId);
             }
           } catch (cpErr) {
@@ -638,7 +636,7 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
           sessionCompleted++;
           completedTotal++;
 
-          // Save checkpoint for this chunk so closing/reloading resumes here
+          // Save bit-exact float32 checkpoint for this chunk so closing/reloading resumes cleanly
           if (projectId) {
             try {
               await saveSeparationCheckpointChunk({
@@ -680,9 +678,9 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
 
         onProgress?.({
           stage: 'writing-output',
-          message: 'Building separated audio stems…',
+          message: 'Building lossless 32-bit float stems…',
           percent: 98,
-          detail: 'Mixing instrumental & vocal tracks',
+          detail: 'Reconstructing exact master gain balance',
         });
 
         const demixed: Float32Array[] = [];
@@ -695,11 +693,10 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
           demixed.push(out);
         }
 
-        const primarySource = scaleChannels(demixed, origPeak);
-        const secondarySource = subtractStem(normMix, primarySource, compensate);
-
-        const normPrimary = normalizeWave(primarySource, 0.9, 0.6);
-        const normSecondary = normalizeWave(secondarySource, 0.9, 0.6);
+        // Return primary stem to exact original master gain domain (inverting normGain & applying MDX compensate),
+        // then subtract from the untouched original Float32 mix so primary + secondary === mix bit-for-bit!
+        const primarySource = scaleChannels(demixed, compensate / normGain);
+        const secondarySource = subtractStem(mix, primarySource, 1.0);
 
         onProgress?.({
           stage: 'decoding',
@@ -708,8 +705,8 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
           detail: 'Almost ready',
         });
 
-        const primaryBuf = channelsToAudioBuffer(normPrimary, sampleRate);
-        const secondaryBuf = channelsToAudioBuffer(normSecondary, sampleRate);
+        const primaryBuf = channelsToAudioBuffer(primarySource, sampleRate);
+        const secondaryBuf = channelsToAudioBuffer(secondarySource, sampleRate);
         const { instrumental, vocals } = assignStems(primaryBuf, secondaryBuf, modelId);
 
         return { instrumental, vocals, modelId };

@@ -526,6 +526,17 @@
               </select>
             </label>
 
+            <label class="select-row">
+              <span>
+                <strong>AI Separation Quality</strong>
+                <small>High Fidelity uses 50% chunk overlap for cleaner boundaries and lower vocal bleed (~1.5× longer)</small>
+              </span>
+              <select id="settingSeparationQuality">
+                <option value="balanced">Balanced — 25% Overlap (Faster)</option>
+                <option value="high">High Fidelity — 50% Overlap (Cleaner Stems)</option>
+              </select>
+            </label>
+
             <label class="toggle-row">
               <span>
                 <strong>Auto-Run AI on Song Load</strong>
@@ -557,11 +568,13 @@
             <label class="select-row">
               <span>
                 <strong>Exported File Format</strong>
-                <small>WAV is fastest &amp; lossless; MP3 is smaller for sharing on phones</small>
+                <small>24-bit WAV is studio lossless and plays everywhere; 32-bit Float is bit-exact for DAWs</small>
               </span>
               <select id="settingExportFormat">
-                <option value="wav">WAV (Lossless, Instant)</option>
-                <option value="mp3">MP3 (192 kbps, Smaller)</option>
+                <option value="wav24">WAV 24-bit (Studio Lossless, Recommended)</option>
+                <option value="wav32f">WAV 32-bit Float (Bit-Exact Master)</option>
+                <option value="wav16">WAV 16-bit CD Quality (TPDF Dithered)</option>
+                <option value="mp3">MP3 320 kbps (High Quality, Smaller)</option>
               </select>
             </label>
           </div>

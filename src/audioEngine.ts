@@ -13,8 +13,8 @@ export interface PlaybackSnapshot {
 }
 
 const LIVE_STRETCH_CONFIG = {
-  blockMs: 100,
-  intervalMs: 25,
+  blockMs: 120,
+  intervalMs: 30,
   splitComputation: true,
 } as const;
 
@@ -46,6 +46,8 @@ export class TrackAudioEngine {
   private instVolumeGain: GainNode | null = null;
   private vocalVolumeGain: GainNode | null = null;
   private masterGain: GainNode | null = null;
+  private directOutGain: GainNode | null = null;
+  private limitedOutGain: GainNode | null = null;
   private outputLimiter: DynamicsCompressorNode | null = null;
 
   private vocalAnalyser: AnalyserNode | null = null;
@@ -114,14 +116,16 @@ export class TrackAudioEngine {
       this.instVolumeGain = this.ctx.createGain();
       this.vocalVolumeGain = this.ctx.createGain();
       this.masterGain = this.ctx.createGain();
+      this.directOutGain = this.ctx.createGain();
+      this.limitedOutGain = this.ctx.createGain();
 
-      // Transparent safety ceiling limiter so stem boosts up to 150% or auto-leveling never harshly clip
+      // Hard-knee true-ceiling safety limiter — bypassed completely unless stem boost or auto-leveling is active
       this.outputLimiter = this.ctx.createDynamicsCompressor();
-      this.outputLimiter.threshold.value = -1.5;
-      this.outputLimiter.knee.value = 3;
-      this.outputLimiter.ratio.value = 16;
-      this.outputLimiter.attack.value = 0.003;
-      this.outputLimiter.release.value = 0.12;
+      this.outputLimiter.threshold.value = -0.3;
+      this.outputLimiter.knee.value = 0;
+      this.outputLimiter.ratio.value = 20;
+      this.outputLimiter.attack.value = 0.001;
+      this.outputLimiter.release.value = 0.08;
 
       this.vocalAnalyser = this.ctx.createAnalyser();
       this.vocalAnalyser.fftSize = 2048;
@@ -176,8 +180,14 @@ export class TrackAudioEngine {
       this.vocalWetGain.connect(this.vocalVolumeGain);
       this.vocalVolumeGain.connect(this.masterGain);
 
+      // Bit-transparent direct output (0 compression/coloration when no gain boost is active)
+      this.masterGain.connect(this.directOutGain);
+      this.directOutGain.connect(this.ctx.destination);
+
+      // Safety ceiling limiter path (engaged only when boosting >100% or auto-leveling shifted vocals)
       this.masterGain.connect(this.outputLimiter);
-      this.outputLimiter.connect(this.ctx.destination);
+      this.outputLimiter.connect(this.limitedOutGain);
+      this.limitedOutGain.connect(this.ctx.destination);
 
       this.instVolumeGain.gain.setValueAtTime(this.backingLevel, this.ctx.currentTime);
       this.vocalVolumeGain.gain.setValueAtTime(this.vocalLevel, this.ctx.currentTime);
@@ -187,6 +197,29 @@ export class TrackAudioEngine {
     }
 
     return this.ctx;
+  }
+
+  private needsSafetyLimiter(): boolean {
+    return (
+      this.backingLevel > 1.001 ||
+      this.vocalLevel > 1.001 ||
+      this.isVocalAutoLevelActive()
+    );
+  }
+
+  private syncOutputLimiter(immediate = false): void {
+    if (!this.ctx || !this.directOutGain || !this.limitedOutGain) return;
+    const now = this.ctx.currentTime;
+    const useLimiter = this.needsSafetyLimiter();
+    const direct = useLimiter ? 0 : 1;
+    const limited = useLimiter ? 1 : 0;
+    if (immediate) {
+      this.directOutGain.gain.setValueAtTime(direct, now);
+      this.limitedOutGain.gain.setValueAtTime(limited, now);
+    } else {
+      this.directOutGain.gain.setTargetAtTime(direct, now, 0.015);
+      this.limitedOutGain.gain.setTargetAtTime(limited, now, 0.015);
+    }
   }
 
   private getSpeedSemitones(): number {
@@ -281,6 +314,8 @@ export class TrackAudioEngine {
       this.vocalMakeupLinear = 1.0;
       this.vocalMakeupGain?.gain.setTargetAtTime(1.0, now, 0.03);
     }
+
+    this.syncOutputLimiter(immediate);
 
     const scheduleAt = immediate ? now : now + 0.015;
 
@@ -432,6 +467,8 @@ export class TrackAudioEngine {
     }
     if (prevWasActive !== nowActive) {
       this.syncProcessingRouting(false);
+    } else {
+      this.syncOutputLimiter(false);
     }
   }
 
@@ -445,6 +482,8 @@ export class TrackAudioEngine {
     if (prevWasActive !== nowActive) {
       this.resetVocalMakeupTracking(nowActive);
       this.syncProcessingRouting(false);
+    } else {
+      this.syncOutputLimiter(false);
     }
   }
 

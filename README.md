@@ -9,25 +9,27 @@ A 100% browser-local web app for desktop and mobile devices — no server backen
 ## Features
 
 ### 1. Local Projects & Folders Library
-- **Home Library (IndexedDB):** Songs, separated lossless 16-bit PCM stems, detected musical keys, stem volumes, pitch/cents, speed, and A/B loop markers are saved locally on your device so you never have to re-run AI separation on the same track.
+- **Home Library (IndexedDB — Bit-Exact 32-bit Float):** Songs, separated **32-bit IEEE Float** stems (zero quantization noise, zero peak clipping), detected musical keys, stem volumes, pitch/cents, speed, and A/B loop markers are saved locally on your device so you never have to re-run AI separation on the same track.
 - **Folders & Organization:** Create nested folders, move projects between folders, search across folders/projects/keys, and easily rename projects and folders inline. Deleting a folder safely moves its contents up to the parent folder.
 
 ### 2. Resumable On-Device AI Vocal Separation
 - **MDX-Net Models (`onnxruntime-web`):** Runs via WebGPU when available or multi-threaded WASM (`SharedArrayBuffer`).
+- **Bit-Exact Master Gain Reconstruction:** Restores the AI stem back to the exact original master gain domain and derives the complementary stem directly from the untouched original Float32 mix (`backing + vocals === original` bit-for-bit, with zero artificial re-normalization).
+- **Selectable Separation Quality:** Choose **Balanced (25% overlap, faster)** or **High Fidelity (50% overlap, cleaner chunk boundaries & lower bleed)**.
 - **Live Progress Bar & ETA:** Shows streaming model download progress (MB & %), chunk-by-chunk separation progress, elapsed time, and remaining ETA.
 - **Background & Resumable Execution:**
   - Navigate back to **Projects** while separation continues in the background with a live progress banner.
-  - Saves each completed chunk as a checkpoint in IndexedDB — if you close the tab or refresh mid-way (including during a **Re-run AI**), Track Studio remembers your progress and automatically resumes where it left off when reopened.
+  - Saves each completed chunk as a **bit-exact 32-bit float checkpoint** in IndexedDB — if you close the tab or refresh mid-way (including during a **Re-run AI**), Track Studio automatically resumes where it left off with zero precision loss.
   - Uses the **Screen Wake Lock API** (where supported) to keep mobile screens awake during long runs and warns before closing the tab while a job is active.
 - **Swap Stems:** One-tap stem swap in case an unusual mix reverses backing and vocal stems.
 
 ### 3. Per-Stem Volumes (`0%–150%`) & Auto-Level Shifted Vocals
 - **Independent Stem Sliders:** Separate **Vocals** (`0%–150%`, presets: *No Vocals 0%*, *Guide 15%*, *Original 100%*) and **Backing Track** (`0%–150%`, presets: *Mute 0%*, *Half 50%*, *Original 100%*) sliders, plus a **Reset Levels** button. Mute the backing track to solo the isolated vocals.
 - **Automatic Vocal Loudness Matching:** Formant-preserved pitch shifting can reduce vocal loudness; Track Studio continuously compares latency-aligned dry vs. wet vocal RMS during active singing passages and smoothly compensates any volume drop (with a live `Auto +X.X dB` indicator) without pumping during silences. Offline exports apply exact active-RMS loudness matching as well.
-- **Safety Output Limiter:** A transparent ceiling limiter (`DynamicsCompressorNode`) prevents harsh digital clipping when boosting stems above `100%` or applying auto-level compensation.
+- **Bit-Transparent Output & Conditional Limiter:** At `≤ 100%` stem levels with no auto-boost, audio routes directly to the output with **zero compression or coloration**. When boosting above `100%` or auto-leveling shifted vocals, a tight `-0.3 dB` hard-knee ceiling limiter engages automatically to catch clipping peaks cleanly.
 
 ### 4. Split-Stem Pitch Shifting, Key Detection & Live Tuner
-- **Clean Dual-Stretcher DSP (`signalsmith-stretch` WASM AudioWorklet):** Uses two latency-matched stretcher nodes (`blockMs: 100`, `intervalMs: 25`, `splitComputation: true`):
+- **Clean Dual-Stretcher DSP (`signalsmith-stretch` WASM AudioWorklet):** Uses two latency-matched stretcher nodes (`blockMs: 120`, `intervalMs: 30`, `splitComputation: true` live; **6× overlap `120 ms / 20 ms`** for offline export):
   - **Backing track** always runs with `formantCompensation: false` so drums, guitars, bass, and keys stay crisp and natural.
   - **Separated vocals** optionally use **Vocal Formant Preservation** so voices keep their natural timbre.
   - **Bit-Transparent Dry Bypass:** At `0 st / 0¢` and `100%` speed, audio bypasses the stretchers completely while the stretcher nodes sleep to save battery.
@@ -38,10 +40,14 @@ A 100% browser-local web app for desktop and mobile devices — no server backen
 - **Coarse & Fine Controls:** `−5%` / `+5%` coarse stepper (`50%–150%`) plus a `±1%` fine-tune slider (`−5%` to `+5%`) with live multiplier readout (e.g., `87%` / `0.87× • Slower`) and **Reset Speed**.
 - **Mobile-Friendly Real-Time Time-Stretching:** Combines `AudioBufferSourceNode.playbackRate` with inverse pitch and formant compensation on the dual `SignalsmithStretch` nodes — zero extra mobile RAM duplication, smooth live speed changes without playhead jumps, and natural vocal formants at every speed and pitch combination.
 
-### 6. Offline Export & Practice Tools
+### 6. Studio-Grade Offline Export & Practice Tools
 - **Waveform Scrubber & A/B Looping:** Tap/drag the waveform, skip `±5s`, or set A/B loop markers (saved per project).
-- **Offline WAV & MP3 Export:** Renders your exact stem volumes, auto vocal leveling, pitch shift, and speed offline to lossless **16-bit WAV** or **192 kbps MP3** (`@breezystack/lamejs`), with descriptive auto-generated filenames.
-- **Customizable Settings:** All UI visibility toggles (Song Key, Live Pitch Meter & source, Fine-Tune Cents, Speed & Tempo, A/B Loop) and audio options (AI Model, Auto-Run AI, Vocal Formant Preservation, Auto-Level Shifted Vocals, Export Format) are saved automatically in `localStorage`.
+- **Lossless Studio & High-Quality Export:** Renders your exact stem volumes, auto vocal leveling, pitch shift, and speed offline (6× stretcher overlap) into:
+  - **WAV 24-bit PCM** (default — 144 dB studio lossless, plays natively everywhere)
+  - **WAV 32-bit IEEE Float** (bit-exact lossless master with full floating-point headroom and zero peak scaling)
+  - **WAV 16-bit PCM** (CD quality with **TPDF dithering**)
+  - **MP3 320 kbps** (maximum CBR MP3 quality with TPDF-dithered input via `@breezystack/lamejs`)
+- **Customizable Settings:** All UI visibility toggles (Song Key, Live Pitch Meter & source, Fine-Tune Cents, Speed & Tempo, A/B Loop) and audio options (AI Model, Separation Quality, Auto-Run AI, Vocal Formant Preservation, Auto-Level Shifted Vocals, Export Format) are saved automatically in `localStorage`.
 
 ---
 

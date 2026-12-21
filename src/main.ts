@@ -1,5 +1,5 @@
 import { TrackAudioEngine, type PlaybackSnapshot } from './audioEngine';
-import { buildExportFilename, exportFinalTrack } from './exporter';
+import { buildExportFilename, exportFinalTrack, formatExportBadgeLabel } from './exporter';
 import { detectMusicalKey, transposeKey, type KeyDetectionResult } from './pitch';
 import {
   clearModelCache,
@@ -15,6 +15,7 @@ import {
   type AppSettings,
   type ExportFormat,
   type LivePitchSource,
+  type SeparationQuality,
 } from './settings';
 import {
   clearSeparationCheckpoint,
@@ -219,6 +220,7 @@ const settingShowFineTune = $<HTMLInputElement>('settingShowFineTune');
 const settingShowSpeed = $<HTMLInputElement>('settingShowSpeed');
 const settingShowLoop = $<HTMLInputElement>('settingShowLoop');
 const settingAiModel = $<HTMLSelectElement>('settingAiModel');
+const settingSeparationQuality = $<HTMLSelectElement>('settingSeparationQuality');
 const settingAutoSeparate = $<HTMLInputElement>('settingAutoSeparate');
 const settingFormantComp = $<HTMLInputElement>('settingFormantComp');
 const settingAutoLevelVocals = $<HTMLInputElement>('settingAutoLevelVocals');
@@ -1031,6 +1033,7 @@ function syncSettingsUI(): void {
   settingShowSpeed.checked = settings.showSpeed;
   settingShowLoop.checked = settings.showLoop;
   settingAiModel.value = settings.aiModel;
+  settingSeparationQuality.value = settings.separationQuality;
   settingAutoSeparate.checked = settings.autoSeparate;
   settingFormantComp.checked = settings.formantCompensation;
   settingAutoLevelVocals.checked = settings.autoLevelVocals;
@@ -1047,7 +1050,7 @@ function syncSettingsUI(): void {
       ? 'Vocal Melody'
       : 'Full Mix';
 
-  exportFormatBadge.textContent = settings.exportFormat.toUpperCase();
+  exportFormatBadge.textContent = formatExportBadgeLabel(settings.exportFormat);
   engine.setLivePitchSource(settings.livePitchSource);
   engine.setAutoLevelVocals(settings.autoLevelVocals);
   engine.setPitch(semitones, cents, settings.formantCompensation);
@@ -1403,6 +1406,7 @@ async function startSeparationJob(params: {
     const result = await separateAudioLocally({
       file: fileForRun,
       modelId: modelToUse,
+      separationQuality: settings.separationQuality,
       audioCtx: ctx,
       projectId: job.projectId,
       resumeFromCheckpoint: resume,
@@ -2189,6 +2193,9 @@ settingShowSpeed.addEventListener('change', () =>
 settingShowLoop.addEventListener('change', () => updateSetting('showLoop', settingShowLoop.checked));
 settingAiModel.addEventListener('change', () =>
   updateSetting('aiModel', settingAiModel.value as AiModelId)
+);
+settingSeparationQuality.addEventListener('change', () =>
+  updateSetting('separationQuality', settingSeparationQuality.value as SeparationQuality)
 );
 settingAutoSeparate.addEventListener('change', () =>
   updateSetting('autoSeparate', settingAutoSeparate.checked)

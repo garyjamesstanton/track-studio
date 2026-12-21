@@ -76,13 +76,16 @@ function matchBufferLoudness(
 }
 
 /**
- * Mixes instrumental and vocal buffers into stereo Float32Arrays, preventing digital clipping.
+ * Mixes instrumental and vocal buffers into stereo Float32Arrays.
+ * When normalizeForInteger is false (32-bit Float WAV), preserves full float headroom bit-for-bit.
+ * When true (24-bit/16-bit WAV & MP3), scales down ONLY if peaks exceed 0.999 to avoid integer clipping.
  */
 function mixStemsToStereo(
   instrumental: AudioBuffer,
   vocals: AudioBuffer | null,
   backingLevel: number,
-  vocalLevel: number
+  vocalLevel: number,
+  normalizeForInteger: boolean
 ): { left: Float32Array<ArrayBuffer>; right: Float32Array<ArrayBuffer>; sampleRate: number } {
   const length = vocals
     ? Math.max(instrumental.length, vocals.length)
@@ -118,9 +121,9 @@ function mixStemsToStereo(
     if (absMax > peak) peak = absMax;
   }
 
-  // Gentle headroom normalization only if mix exceeds 0 dBFS
-  if (peak > 0.99) {
-    const scale = 0.98 / peak;
+  // Only scale down for integer formats when peaks would actually clip (> 0.999)
+  if (normalizeForInteger && peak > 0.999) {
+    const scale = 0.995 / peak;
     for (let i = 0; i < length; i++) {
       left[i] *= scale;
       right[i] *= scale;
@@ -152,9 +155,10 @@ async function processBufferOffline(
     numberOfOutputs: 1,
     outputChannelCount: [2],
   });
+  // High-overlap 6x windowing (120ms block / 20ms hop) for studio-grade offline pitch & tempo fidelity
   await stretch.configure({
-    blockMs: 100,
-    intervalMs: 25,
+    blockMs: 120,
+    intervalMs: 20,
     splitComputation: false,
   });
 
@@ -181,6 +185,7 @@ async function renderProcessedBuffer(opts: ExportOptions): Promise<AudioBuffer> 
   const rate = Math.max(0.5, Math.min(1.5, opts.playbackRate || 1.0));
   const needsPitch = Math.abs(opts.totalSemitones) >= 0.001;
   const needsSpeed = Math.abs(rate - 1.0) >= 0.001;
+  const normalizeForInteger = opts.format !== 'wav32f';
 
   // Fast path: no pitch shift or speed change needed (100% untouched audio)
   if (!needsPitch && !needsSpeed) {
@@ -189,7 +194,8 @@ async function renderProcessedBuffer(opts: ExportOptions): Promise<AudioBuffer> 
       opts.instrumental,
       opts.vocals,
       opts.backingLevel,
-      opts.vocalLevel
+      opts.vocalLevel,
+      normalizeForInteger
     );
     const out = new AudioBuffer({
       length: left.length,
@@ -245,7 +251,8 @@ async function renderProcessedBuffer(opts: ExportOptions): Promise<AudioBuffer> 
     processedInst,
     processedVocals,
     opts.backingLevel,
-    opts.vocalLevel
+    opts.vocalLevel,
+    normalizeForInteger
   );
   const out = new AudioBuffer({
     length: left.length,
@@ -257,15 +264,124 @@ async function renderProcessedBuffer(opts: ExportOptions): Promise<AudioBuffer> 
   return out;
 }
 
-function floatToInt16(sample: number): number {
+/**
+ * Converts a float sample in [-1, 1] to signed 16-bit integer using Triangular PDF (TPDF) dithering
+ * to eliminate quantization distortion on quiet passages and fade-outs.
+ */
+function floatToInt16Dithered(sample: number): number {
+  const tpdf = (Math.random() - Math.random()) / 32768;
+  const s = Math.max(-1, Math.min(1, sample + tpdf));
+  const scaled = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+  return Math.max(-32768, Math.min(32767, scaled));
+}
+
+function floatToInt24(sample: number): number {
   const s = Math.max(-1, Math.min(1, sample));
-  return s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+  const scaled = s < 0 ? Math.round(s * 0x800000) : Math.round(s * 0x7fffff);
+  return Math.max(-0x800000, Math.min(0x7fffff, scaled));
+}
+
+function writeWavHeader(
+  view: DataView,
+  audioFormat: 1 | 3,
+  numChannels: number,
+  sampleRate: number,
+  bitsPerSample: 16 | 24 | 32,
+  dataSize: number
+): void {
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+  const bytesPerSample = bitsPerSample / 8;
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, audioFormat, true); // 1 = PCM integer, 3 = IEEE Float
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * numChannels * bytesPerSample, true);
+  view.setUint16(32, numChannels * bytesPerSample, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataSize, true);
 }
 
 /**
- * Encodes a stereo AudioBuffer as 16-bit PCM WAV.
+ * Encodes a stereo AudioBuffer as 24-bit signed PCM WAV (studio lossless standard, 144 dB dynamic range).
  */
-function encodeWav(buffer: AudioBuffer): Blob {
+function encodeWav24(buffer: AudioBuffer): Blob {
+  const numChannels = Math.min(2, buffer.numberOfChannels);
+  const sampleRate = buffer.sampleRate;
+  const length = buffer.length;
+  const bytesPerSample = 3;
+  const dataSize = length * numChannels * bytesPerSample;
+  const arrayBuf = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(arrayBuf);
+
+  writeWavHeader(view, 1, numChannels, sampleRate, 24, dataSize);
+
+  const ch0 = buffer.getChannelData(0);
+  const ch1 = numChannels > 1 ? buffer.getChannelData(1) : ch0;
+
+  let offset = 44;
+  for (let i = 0; i < length; i++) {
+    const v0 = floatToInt24(ch0[i]);
+    view.setUint8(offset, v0 & 0xff);
+    view.setUint8(offset + 1, (v0 >> 8) & 0xff);
+    view.setUint8(offset + 2, (v0 >> 16) & 0xff);
+    offset += 3;
+
+    if (numChannels > 1) {
+      const v1 = floatToInt24(ch1[i]);
+      view.setUint8(offset, v1 & 0xff);
+      view.setUint8(offset + 1, (v1 >> 8) & 0xff);
+      view.setUint8(offset + 2, (v1 >> 16) & 0xff);
+      offset += 3;
+    }
+  }
+
+  return new Blob([arrayBuf], { type: 'audio/wav' });
+}
+
+/**
+ * Encodes a stereo AudioBuffer as 32-bit IEEE Float WAV (bit-exact lossless master with full float headroom).
+ */
+function encodeWav32Float(buffer: AudioBuffer): Blob {
+  const numChannels = Math.min(2, buffer.numberOfChannels);
+  const sampleRate = buffer.sampleRate;
+  const length = buffer.length;
+  const bytesPerSample = 4;
+  const dataSize = length * numChannels * bytesPerSample;
+  const arrayBuf = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(arrayBuf);
+
+  writeWavHeader(view, 3, numChannels, sampleRate, 32, dataSize);
+
+  const ch0 = buffer.getChannelData(0);
+  const ch1 = numChannels > 1 ? buffer.getChannelData(1) : ch0;
+
+  let offset = 44;
+  for (let i = 0; i < length; i++) {
+    view.setFloat32(offset, ch0[i], true);
+    offset += 4;
+    if (numChannels > 1) {
+      view.setFloat32(offset, ch1[i], true);
+      offset += 4;
+    }
+  }
+
+  return new Blob([arrayBuf], { type: 'audio/wav' });
+}
+
+/**
+ * Encodes a stereo AudioBuffer as 16-bit PCM WAV with TPDF dithering (CD quality).
+ */
+function encodeWav16(buffer: AudioBuffer): Blob {
   const numChannels = Math.min(2, buffer.numberOfChannels);
   const sampleRate = buffer.sampleRate;
   const length = buffer.length;
@@ -274,35 +390,17 @@ function encodeWav(buffer: AudioBuffer): Blob {
   const arrayBuf = new ArrayBuffer(44 + dataSize);
   const view = new DataView(arrayBuf);
 
-  const writeStr = (offset: number, str: string) => {
-    for (let i = 0; i < str.length; i++) {
-      view.setUint8(offset + i, str.charCodeAt(i));
-    }
-  };
-
-  writeStr(0, 'RIFF');
-  view.setUint32(4, 36 + dataSize, true);
-  writeStr(8, 'WAVE');
-  writeStr(12, 'fmt ');
-  view.setUint32(16, 16, true); // PCM chunk size
-  view.setUint16(20, 1, true); // PCM format
-  view.setUint16(22, numChannels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * numChannels * bytesPerSample, true);
-  view.setUint16(32, numChannels * bytesPerSample, true);
-  view.setUint16(34, 16, true); // Bits per sample
-  writeStr(36, 'data');
-  view.setUint32(40, dataSize, true);
+  writeWavHeader(view, 1, numChannels, sampleRate, 16, dataSize);
 
   const ch0 = buffer.getChannelData(0);
   const ch1 = numChannels > 1 ? buffer.getChannelData(1) : ch0;
 
   let offset = 44;
   for (let i = 0; i < length; i++) {
-    view.setInt16(offset, floatToInt16(ch0[i]), true);
+    view.setInt16(offset, floatToInt16Dithered(ch0[i]), true);
     offset += 2;
     if (numChannels > 1) {
-      view.setInt16(offset, floatToInt16(ch1[i]), true);
+      view.setInt16(offset, floatToInt16Dithered(ch1[i]), true);
       offset += 2;
     }
   }
@@ -311,9 +409,9 @@ function encodeWav(buffer: AudioBuffer): Blob {
 }
 
 /**
- * Encodes a stereo AudioBuffer as 192 kbps MP3 using @breezystack/lamejs.
+ * Encodes a stereo AudioBuffer as 320 kbps CBR MP3 (maximum MP3 fidelity) with TPDF-dithered input.
  */
-function encodeMp3(buffer: AudioBuffer, kbps = 192): Blob {
+function encodeMp3(buffer: AudioBuffer, kbps = 320): Blob {
   const channels = Math.min(2, buffer.numberOfChannels);
   const sampleRate = buffer.sampleRate;
   const encoder = new lamejs.Mp3Encoder(channels, sampleRate, kbps);
@@ -324,8 +422,8 @@ function encodeMp3(buffer: AudioBuffer, kbps = 192): Blob {
   const left16 = new Int16Array(buffer.length);
   const right16 = new Int16Array(buffer.length);
   for (let i = 0; i < buffer.length; i++) {
-    left16[i] = floatToInt16(ch0[i]);
-    right16[i] = floatToInt16(ch1[i]);
+    left16[i] = floatToInt16Dithered(ch0[i]);
+    right16[i] = floatToInt16Dithered(ch1[i]);
   }
 
   const mp3Chunks: BlobPart[] = [];
@@ -350,14 +448,36 @@ function encodeMp3(buffer: AudioBuffer, kbps = 192): Blob {
   return new Blob(mp3Chunks, { type: 'audio/mpeg' });
 }
 
+export function formatExportBadgeLabel(format: ExportFormat): string {
+  switch (format) {
+    case 'wav24':
+      return 'WAV 24-bit';
+    case 'wav32f':
+      return 'WAV 32-bit';
+    case 'wav16':
+      return 'WAV 16-bit';
+    case 'mp3':
+      return 'MP3 320k';
+  }
+}
+
 export async function exportFinalTrack(opts: ExportOptions): Promise<Blob> {
   const rendered = await renderProcessedBuffer(opts);
-  if (opts.format === 'mp3') {
-    opts.onStatus?.('Encoding MP3 (192 kbps)…');
-    return encodeMp3(rendered, 192);
+  switch (opts.format) {
+    case 'mp3':
+      opts.onStatus?.('Encoding MP3 (320 kbps)…');
+      return encodeMp3(rendered, 320);
+    case 'wav32f':
+      opts.onStatus?.('Encoding 32-bit Float Lossless WAV…');
+      return encodeWav32Float(rendered);
+    case 'wav16':
+      opts.onStatus?.('Encoding 16-bit Dithered WAV…');
+      return encodeWav16(rendered);
+    case 'wav24':
+    default:
+      opts.onStatus?.('Encoding 24-bit Lossless WAV…');
+      return encodeWav24(rendered);
   }
-  opts.onStatus?.('Encoding WAV…');
-  return encodeWav(rendered);
 }
 
 export function buildExportFilename(
@@ -401,6 +521,10 @@ export function buildExportFilename(
   if (transposedKey && transposedKey !== '—') {
     parts.push(`Key_${transposedKey.replace(/\s+/g, '')}`);
   }
+  if (format === 'wav32f') {
+    parts.push('32bit');
+  }
 
-  return `${parts.join('_')}.${format}`;
+  const ext = format === 'mp3' ? 'mp3' : 'wav';
+  return `${parts.join('_')}.${ext}`;
 }

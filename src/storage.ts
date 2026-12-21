@@ -61,6 +61,7 @@ export interface SeparationCheckpointChunk {
   kind: 'chunk';
   chunkIndex: number;
   scale: number;
+  encoding?: 'f32' | 'int16';
   blob: Blob;
 }
 
@@ -78,7 +79,7 @@ interface OriginalBlobRecord {
 interface PcmBlobRecord {
   key: string;
   projectId: string;
-  kind: 'pcm16';
+  kind: 'pcm16' | 'f32';
   blob: Blob;
   sampleRate: number;
   numberOfChannels: number;
@@ -222,11 +223,12 @@ function vocalsBlobKey(projectId: string): string {
 }
 
 /**
- * Encodes an AudioBuffer as planar 16-bit signed PCM inside a Blob.
- * Fast (<100ms for a full song), lossless at 16-bit, and 100% sample-accurate
- * so separated stems always stay perfectly phase-aligned on reload.
+ * Encodes an AudioBuffer as planar 32-bit IEEE Float PCM inside a Blob.
+ * 100% bit-exact lossless with Web Audio's internal representation, preserves
+ * floating-point headroom above 0 dBFS without clipping, and stays sample-accurate
+ * so separated stems remain perfectly phase-aligned on reload.
  */
-function audioBufferToPcmBlob(buffer: AudioBuffer): {
+function audioBufferToFloat32Blob(buffer: AudioBuffer): {
   blob: Blob;
   sampleRate: number;
   numberOfChannels: number;
@@ -234,20 +236,14 @@ function audioBufferToPcmBlob(buffer: AudioBuffer): {
 } {
   const numChannels = Math.min(2, buffer.numberOfChannels);
   const length = buffer.length;
-  const pcm = new Int16Array(numChannels * length);
+  const f32 = new Float32Array(numChannels * length);
 
   for (let ch = 0; ch < numChannels; ch++) {
-    const src = buffer.getChannelData(ch);
-    const offset = ch * length;
-    for (let i = 0; i < length; i++) {
-      const s = src[i];
-      const clamped = s < -1 ? -1 : s > 1 ? 1 : s;
-      pcm[offset + i] = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
-    }
+    f32.set(buffer.getChannelData(ch), ch * length);
   }
 
   return {
-    blob: new Blob([pcm.buffer], { type: 'application/octet-stream' }),
+    blob: new Blob([f32.buffer], { type: 'application/octet-stream' }),
     sampleRate: buffer.sampleRate,
     numberOfChannels: numChannels,
     length,
@@ -256,13 +252,23 @@ function audioBufferToPcmBlob(buffer: AudioBuffer): {
 
 async function pcmRecordToAudioBuffer(rec: PcmBlobRecord): Promise<AudioBuffer> {
   const arrayBuf = await rec.blob.arrayBuffer();
-  const pcm = new Int16Array(arrayBuf);
   const audioBuffer = new AudioBuffer({
     length: rec.length,
     numberOfChannels: rec.numberOfChannels,
     sampleRate: rec.sampleRate,
   });
 
+  if (rec.kind === 'f32') {
+    const f32 = new Float32Array(arrayBuf);
+    for (let ch = 0; ch < rec.numberOfChannels; ch++) {
+      const offset = ch * rec.length;
+      audioBuffer.getChannelData(ch).set(f32.subarray(offset, offset + rec.length));
+    }
+    return audioBuffer;
+  }
+
+  // Legacy 16-bit signed PCM fallback for previously saved projects
+  const pcm = new Int16Array(arrayBuf);
   for (let ch = 0; ch < rec.numberOfChannels; ch++) {
     const dest = audioBuffer.getChannelData(ch);
     const offset = ch * rec.length;
@@ -469,20 +475,20 @@ export async function saveProjectStems(params: {
 }): Promise<ProjectRecord | null> {
   void requestPersistentStorage();
 
-  // Prepare PCM Blobs outside the IndexedDB transaction (critical for iOS Safari)
-  const instEncoded = audioBufferToPcmBlob(params.instrumental);
-  const vocEncoded = audioBufferToPcmBlob(params.vocals);
+  // Prepare lossless 32-bit float Blobs outside the IndexedDB transaction (critical for iOS Safari)
+  const instEncoded = audioBufferToFloat32Blob(params.instrumental);
+  const vocEncoded = audioBufferToFloat32Blob(params.vocals);
 
   const instRecord: PcmBlobRecord = {
     key: instrumentalBlobKey(params.projectId),
     projectId: params.projectId,
-    kind: 'pcm16',
+    kind: 'f32',
     ...instEncoded,
   };
   const vocRecord: PcmBlobRecord = {
     key: vocalsBlobKey(params.projectId),
     projectId: params.projectId,
-    kind: 'pcm16',
+    kind: 'f32',
     ...vocEncoded,
   };
 
@@ -543,7 +549,12 @@ export async function loadProjectAudio(
     type: origRec.mimeType || origRec.blob.type || 'audio/mpeg',
   });
 
-  if (instRec && instRec.kind === 'pcm16' && vocRec && vocRec.kind === 'pcm16') {
+  if (
+    instRec &&
+    (instRec.kind === 'f32' || instRec.kind === 'pcm16') &&
+    vocRec &&
+    (vocRec.kind === 'f32' || vocRec.kind === 'pcm16')
+  ) {
     const [instrumentalBuffer, vocalsBuffer] = await Promise.all([
       pcmRecordToAudioBuffer(instRec),
       pcmRecordToAudioBuffer(vocRec),
@@ -597,27 +608,31 @@ function checkpointChunkKey(projectId: string, chunkIndex: number): string {
   return `chunk:${projectId}:${chunkIndex}`;
 }
 
-function encodeFloat32ChunkToBlob(data: Float32Array): { blob: Blob; scale: number } {
-  let maxAbs = 0;
-  for (let i = 0; i < data.length; i++) {
-    const a = Math.abs(data[i]);
-    if (a > maxAbs) maxAbs = a;
-  }
-  const scale = maxAbs > 1e-7 ? maxAbs : 1;
-  const inv = 32767 / scale;
-  const pcm = new Int16Array(data.length);
-  for (let i = 0; i < data.length; i++) {
-    const v = Math.round(data[i] * inv);
-    pcm[i] = v < -32767 ? -32767 : v > 32767 ? 32767 : v;
-  }
+function encodeFloat32ChunkToBlob(data: Float32Array): {
+  blob: Blob;
+  scale: number;
+  encoding: 'f32';
+} {
+  // Store raw 32-bit float samples bit-for-bit so resumed runs are identical to uninterrupted runs
+  const copy = new Float32Array(data.length);
+  copy.set(data);
   return {
-    blob: new Blob([pcm.buffer], { type: 'application/octet-stream' }),
-    scale,
+    blob: new Blob([copy.buffer], { type: 'application/octet-stream' }),
+    scale: 1,
+    encoding: 'f32',
   };
 }
 
-export async function decodeCheckpointChunkBlob(blob: Blob, scale: number): Promise<Float32Array> {
+export async function decodeCheckpointChunkBlob(
+  blob: Blob,
+  scale: number,
+  encoding?: 'f32' | 'int16'
+): Promise<Float32Array> {
   const buf = await blob.arrayBuffer();
+  if (encoding === 'f32') {
+    return new Float32Array(buf);
+  }
+  // Legacy Int16 checkpoint fallback
   const pcm = new Int16Array(buf);
   const out = new Float32Array(pcm.length);
   const factor = scale / 32767;
@@ -728,7 +743,7 @@ export async function saveSeparationCheckpointChunk(params: {
   chunkOutput: Float32Array;
 }): Promise<void> {
   void requestPersistentStorage();
-  const { blob, scale } = encodeFloat32ChunkToBlob(params.chunkOutput);
+  const { blob, scale, encoding } = encodeFloat32ChunkToBlob(params.chunkOutput);
   const now = Date.now();
 
   const metaRec: SeparationCheckpointMeta = {
@@ -752,6 +767,7 @@ export async function saveSeparationCheckpointChunk(params: {
     kind: 'chunk',
     chunkIndex: params.chunkIndex,
     scale,
+    encoding,
     blob,
   };
 
