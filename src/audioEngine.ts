@@ -43,13 +43,17 @@ export class TrackAudioEngine {
   private rafId: number | null = null;
   private onTick: ((snap: PlaybackSnapshot) => void) | null = null;
 
-  public async ensureContext(): Promise<AudioContext> {
+  public async ensureContext(requireRunning = false): Promise<AudioContext> {
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
     }
     if (this.ctx.state === 'suspended') {
-      await this.ctx.resume();
+      if (requireRunning) {
+        await this.ctx.resume();
+      } else {
+        void this.ctx.resume().catch(() => {});
+      }
     }
 
     if (!this.stretchNode) {
@@ -225,7 +229,7 @@ export class TrackAudioEngine {
 
   public async play(): Promise<void> {
     if (!this.instrumentalBuffer) return;
-    const ctx = await this.ensureContext();
+    const ctx = await this.ensureContext(true);
     if (this.isPlaying) return;
 
     const dur = this.getDuration();

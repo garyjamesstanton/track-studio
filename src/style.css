@@ -298,19 +298,62 @@ html, body {
   margin-top: 12px;
 }
 
+.progress-meta-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+  font-size: 0.82rem;
+}
+
+.progress-detail {
+  color: var(--text-muted);
+  min-width: 0;
+}
+
+.progress-meta {
+  color: var(--text);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .progress-track {
   width: 100%;
-  height: 8px;
+  height: 10px;
   border-radius: 999px;
   background: var(--surface-alt);
   overflow: hidden;
 }
 
 .progress-bar {
+  position: relative;
   height: 100%;
   width: 0%;
+  border-radius: 999px;
   background: linear-gradient(90deg, var(--accent-strong), var(--accent));
-  transition: width 0.2s ease;
+  transition: width 0.25s ease;
+  overflow: hidden;
+}
+
+.progress-bar.active-shimmer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.28) 50%,
+    transparent 100%
+  );
+  animation: bar-shimmer 1.6s infinite linear;
+}
+
+@keyframes bar-shimmer {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
 }
 
 .progress-bar.indeterminate {

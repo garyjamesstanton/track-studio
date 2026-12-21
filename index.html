@@ -73,7 +73,19 @@
           </div>
 
           <div id="aiProgressWrap" class="progress-wrap hidden">
-            <div class="progress-track">
+            <div class="progress-meta-row">
+              <span id="aiProgressDetail" class="progress-detail"></span>
+              <span id="aiProgressMeta" class="progress-meta"></span>
+            </div>
+            <div
+              id="aiProgressTrack"
+              class="progress-track"
+              role="progressbar"
+              aria-label="Vocal separation progress"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="0"
+            >
               <div id="aiProgressBar" class="progress-bar"></div>
             </div>
           </div>

@@ -54,6 +54,9 @@ const aiMessage = $<HTMLElement>('aiMessage');
 const runAiBtn = $<HTMLButtonElement>('runAiBtn');
 const swapStemsBtn = $<HTMLButtonElement>('swapStemsBtn');
 const aiProgressWrap = $<HTMLElement>('aiProgressWrap');
+const aiProgressDetail = $<HTMLElement>('aiProgressDetail');
+const aiProgressMeta = $<HTMLElement>('aiProgressMeta');
+const aiProgressTrack = $<HTMLElement>('aiProgressTrack');
 const aiProgressBar = $<HTMLElement>('aiProgressBar');
 
 const playerCard = $<HTMLElement>('playerCard');
@@ -286,17 +289,70 @@ function updatePitchUI(): void {
   engine.setPitch(semitones, cents, settings.formantCompensation);
 }
 
+let aiStartTimeMs: number | null = null;
+let aiElapsedTimer: number | null = null;
+let aiLastPercent: number | null = null;
+
+function updateAiMetaText(): void {
+  const parts: string[] = [];
+  if (aiLastPercent !== null) {
+    parts.push(`${aiLastPercent}%`);
+  }
+  if (aiStartTimeMs !== null) {
+    const elapsedSec = Math.max(0, Math.floor((performance.now() - aiStartTimeMs) / 1000));
+    parts.push(formatTime(elapsedSec));
+  }
+  aiProgressMeta.textContent = parts.join(' • ');
+}
+
+function stopAiElapsedTimer(): void {
+  if (aiElapsedTimer !== null) {
+    window.clearInterval(aiElapsedTimer);
+    aiElapsedTimer = null;
+  }
+  aiStartTimeMs = null;
+  aiLastPercent = null;
+}
+
 function setAiStatus(
   badgeText: string,
   badgeClass: 'badge-neutral' | 'badge-working' | 'badge-ready' | 'badge-error',
   message: string,
-  showIndeterminateProgress = false
+  progress: false | { percent: number | null; detail?: string } = false
 ): void {
   aiBadge.textContent = badgeText;
   aiBadge.className = `badge ${badgeClass}`;
   aiMessage.textContent = message;
-  aiProgressWrap.classList.toggle('hidden', !showIndeterminateProgress);
-  aiProgressBar.classList.toggle('indeterminate', showIndeterminateProgress);
+
+  if (progress === false) {
+    aiProgressWrap.classList.add('hidden');
+    aiProgressBar.classList.remove('indeterminate', 'active-shimmer');
+    aiProgressBar.style.width = '0%';
+    aiProgressDetail.textContent = '';
+    aiProgressMeta.textContent = '';
+    aiProgressTrack.setAttribute('aria-valuenow', '0');
+    return;
+  }
+
+  aiProgressWrap.classList.remove('hidden');
+  aiProgressDetail.textContent = progress.detail ?? '';
+  aiLastPercent = progress.percent;
+
+  if (progress.percent === null) {
+    aiProgressBar.style.width = '';
+    aiProgressBar.classList.add('indeterminate');
+    aiProgressBar.classList.remove('active-shimmer');
+    aiProgressTrack.removeAttribute('aria-valuenow');
+  } else {
+    const clamped = Math.max(0, Math.min(100, Math.round(progress.percent)));
+    aiLastPercent = clamped;
+    aiProgressBar.classList.remove('indeterminate');
+    aiProgressBar.classList.add('active-shimmer');
+    aiProgressBar.style.width = `${clamped}%`;
+    aiProgressTrack.setAttribute('aria-valuenow', String(clamped));
+  }
+
+  updateAiMetaText();
 }
 
 async function refreshDeviceAndCacheInfo(): Promise<void> {
@@ -319,6 +375,10 @@ async function runAiSeparation(): Promise<void> {
   runAiBtn.disabled = true;
   saveTrackBtn.disabled = true;
 
+  aiStartTimeMs = performance.now();
+  aiLastPercent = 0;
+  aiElapsedTimer = window.setInterval(updateAiMetaText, 1000);
+
   try {
     const ctx = await engine.ensureContext();
     const result = await separateAudioLocally(
@@ -326,9 +386,17 @@ async function runAiSeparation(): Promise<void> {
       settings.aiModel,
       ctx,
       (prog) => {
-        setAiStatus('Working…', 'badge-working', prog.message, true);
-      }
+        const badgeLabel = prog.percent !== null ? `Working ${prog.percent}%` : 'Working…';
+        setAiStatus(badgeLabel, 'badge-working', prog.message, {
+          percent: prog.percent,
+          detail: prog.detail,
+        });
+      },
+      engine.getDuration()
     );
+
+    const totalSec = aiStartTimeMs !== null ? Math.round((performance.now() - aiStartTimeMs) / 1000) : 0;
+    stopAiElapsedTimer();
 
     engine.setSeparatedStems(result.instrumental, result.vocals);
     // Default straight to 0% vocals after separation so Dad hears the backing track immediately
@@ -338,16 +406,23 @@ async function runAiSeparation(): Promise<void> {
 
     const modelLabel =
       result.modelId === 'UVR_MDXNET_KARA_2' ? 'Karaoke (backing kept)' : result.modelId;
-    setAiStatus('AI Ready', 'badge-ready', `Separated with ${modelLabel}`, false);
+    setAiStatus(
+      'AI Ready',
+      'badge-ready',
+      `Separated with ${modelLabel} in ${formatTime(totalSec)}`,
+      false
+    );
     runAiBtn.textContent = 'Re-run AI';
     swapStemsBtn.classList.remove('hidden');
     showToast('Vocals separated! Slide Vocal Level live while playing.');
     void refreshDeviceAndCacheInfo();
   } catch (err) {
+    stopAiElapsedTimer();
     const msg = err instanceof Error ? err.message : 'Separation failed';
     setAiStatus('AI Error', 'badge-error', msg, false);
     showToast(`AI separation failed: ${msg}`);
   } finally {
+    stopAiElapsedTimer();
     isSeparating = false;
     runAiBtn.disabled = false;
     saveTrackBtn.disabled = false;
