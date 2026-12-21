@@ -56,6 +56,21 @@
           </div>
         </section>
 
+        <!-- Interrupted / Paused Separation Banner (shown if a prior run was closed mid-way) -->
+        <section id="pausedJobBanner" class="card paused-job-banner hidden" aria-live="polite">
+          <div class="bg-job-top">
+            <div class="bg-job-info">
+              <span id="pausedJobBadge" class="badge badge-warn">Paused 0%</span>
+              <span id="pausedJobTitle" class="bg-job-title">Paused separation</span>
+            </div>
+            <div class="ai-buttons">
+              <button id="pausedJobResumeBtn" class="btn btn-primary btn-sm" type="button">Resume</button>
+              <button id="pausedJobDiscardBtn" class="btn btn-ghost btn-sm" type="button">Discard</button>
+            </div>
+          </div>
+          <div id="pausedJobDetail" class="progress-detail" style="margin-top: 6px;"></div>
+        </section>
+
         <!-- Home Screen: Projects & Folders Library -->
         <section id="homeView" class="library-view" aria-label="Projects Library">
           <div class="library-toolbar">

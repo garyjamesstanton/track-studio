@@ -9,6 +9,7 @@ import type { AiModelId } from './settings';
 import {
   clearSeparationCheckpoint,
   decodeCheckpointChunkBlob,
+  initSeparationCheckpoint,
   loadSeparationCheckpoint,
   saveSeparationCheckpointChunk,
 } from './storage';
@@ -584,6 +585,22 @@ export async function separateAudioLocally(options: SeparateAudioOptions): Promi
         }
 
         const initialCompleted = completedSet.size;
+        if (projectId && initialCompleted === 0) {
+          try {
+            await initSeparationCheckpoint({
+              projectId,
+              modelId,
+              totalChunks,
+              chunkSize,
+              stepSize,
+              paddedLength,
+              originalSamples: origSamples,
+              trim,
+            });
+          } catch (cpInitErr) {
+            console.warn('Could not init separation checkpoint:', cpInitErr);
+          }
+        }
         const startFrac = initialCompleted / totalChunks;
         const startPct = Math.round(demixStartPercent + startFrac * (demixEndPercent - demixStartPercent));
 

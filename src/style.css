@@ -306,6 +306,12 @@ html, body {
   padding: 14px 16px;
 }
 
+.paused-job-banner {
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(30, 41, 59, 0.96);
+  padding: 14px 16px;
+}
+
 .bg-job-top {
   display: flex;
   align-items: center;

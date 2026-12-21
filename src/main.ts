@@ -28,6 +28,7 @@ import {
   listFolders,
   listProjects,
   loadProjectAudio,
+  loadProjectOriginalFile,
   renameFolder,
   saveProjectStems,
   updateProjectMeta,
@@ -95,6 +96,14 @@ const bgJobViewBtn = $<HTMLButtonElement>('bgJobViewBtn');
 const bgJobDetail = $<HTMLElement>('bgJobDetail');
 const bgJobMeta = $<HTMLElement>('bgJobMeta');
 const bgJobProgressBar = $<HTMLElement>('bgJobProgressBar');
+
+// Paused / interrupted separation banner DOM
+const pausedJobBanner = $<HTMLElement>('pausedJobBanner');
+const pausedJobBadge = $<HTMLElement>('pausedJobBadge');
+const pausedJobTitle = $<HTMLElement>('pausedJobTitle');
+const pausedJobResumeBtn = $<HTMLButtonElement>('pausedJobResumeBtn');
+const pausedJobDiscardBtn = $<HTMLButtonElement>('pausedJobDiscardBtn');
+const pausedJobDetail = $<HTMLElement>('pausedJobDetail');
 
 // Library DOM
 const fileInput = $<HTMLInputElement>('fileInput');
@@ -719,12 +728,13 @@ function renderLibrary(): void {
     const statusBadge = document.createElement('span');
     const isThisJobActive = activeJob !== null && activeJob.projectId === project.id;
     const cp = project.separationCheckpoint;
+    const hasCp = Boolean(cp && cp.totalChunks > 0);
     if (isThisJobActive) {
       statusBadge.className = 'badge badge-working';
       statusBadge.dataset.activeJobBadge = project.id;
       statusBadge.textContent =
         activeJob!.percent !== null ? `Separating ${activeJob!.percent}%` : 'Separating…';
-    } else if (cp && cp.totalChunks > 0 && cp.completedChunks > 0 && !project.hasSeparatedStems) {
+    } else if (hasCp && cp) {
       const pct = Math.min(99, Math.round((cp.completedChunks / cp.totalChunks) * 100));
       statusBadge.className = 'badge badge-warn';
       statusBadge.textContent = `Paused ${pct}%`;
@@ -739,7 +749,7 @@ function renderLibrary(): void {
     top.append(title, statusBadge);
 
     const metaParts: string[] = [formatTime(project.duration)];
-    if (cp && cp.totalChunks > 0 && cp.completedChunks > 0 && !project.hasSeparatedStems && !isThisJobActive) {
+    if (hasCp && cp && !isThisJobActive) {
       metaParts.push(`${cp.completedChunks}/${cp.totalChunks} chunks saved`);
     }
     if (project.detectedKey) {
@@ -851,6 +861,7 @@ function renderLibrary(): void {
   const isEmptyView = visibleFolders.length === 0 && visibleProjects.length === 0;
   libraryEmptySearch.classList.toggle('hidden', !(q && isEmptyView));
   dropZone.classList.toggle('hidden', !(!q && isEmptyView));
+  syncPausedJobBanner();
 }
 
 async function refreshLibrary(): Promise<void> {
@@ -1111,6 +1122,7 @@ function syncActiveJobUI(): void {
       restartAiBtn.disabled = false;
       saveTrackBtn.disabled = isExporting;
     }
+    syncPausedJobBanner();
     return;
   }
 
@@ -1164,6 +1176,53 @@ function syncActiveJobUI(): void {
     restartAiBtn.disabled = false;
     saveTrackBtn.disabled = isExporting;
   }
+
+  syncPausedJobBanner();
+}
+
+function hasResumableCheckpoint(project: ProjectRecord | null | undefined): boolean {
+  return Boolean(project?.separationCheckpoint && project.separationCheckpoint.totalChunks > 0);
+}
+
+function findFirstPausedProject(): ProjectRecord | null {
+  for (const p of allProjects) {
+    if (activeJob && activeJob.projectId === p.id) continue;
+    if (hasResumableCheckpoint(p)) return p;
+  }
+  return null;
+}
+
+let currentPausedBannerProject: ProjectRecord | null = null;
+
+function syncPausedJobBanner(): void {
+  if (activeJob) {
+    pausedJobBanner.classList.add('hidden');
+    currentPausedBannerProject = null;
+    return;
+  }
+
+  const paused = findFirstPausedProject();
+  const viewingThatProject =
+    paused !== null &&
+    !studioView.classList.contains('hidden') &&
+    activeProject?.id === paused.id;
+
+  if (!paused || viewingThatProject || !paused.separationCheckpoint) {
+    pausedJobBanner.classList.add('hidden');
+    currentPausedBannerProject = null;
+    return;
+  }
+
+  currentPausedBannerProject = paused;
+  const cp = paused.separationCheckpoint;
+  const pct = Math.min(99, Math.round((cp.completedChunks / cp.totalChunks) * 100));
+  pausedJobBadge.textContent = `Paused ${pct}%`;
+  pausedJobTitle.textContent = paused.name;
+  pausedJobDetail.textContent =
+    cp.completedChunks > 0
+      ? `${cp.completedChunks} of ${cp.totalChunks} chunks saved — ready to pick up where you left off`
+      : `Interrupted before chunk 1 finished (${cp.totalChunks} chunks total) — ready to resume`;
+  pausedJobBanner.classList.remove('hidden');
 }
 
 function startJobElapsedTimer(): void {
@@ -1206,35 +1265,46 @@ async function refreshDeviceAndCacheInfo(): Promise<void> {
   }
 }
 
-async function runAiSeparation(opts: { resumeFromCheckpoint?: boolean } = {}): Promise<void> {
-  if (!currentFile) return;
+async function startSeparationJob(params: {
+  project: ProjectRecord | null;
+  file: File;
+  durationSeconds: number;
+  resumeFromCheckpoint: boolean;
+}): Promise<void> {
   if (activeJob) {
     showToast(`"${activeJob.projectName}" is currently separating—please wait for it to finish.`);
     return;
   }
 
-  const projectForRun = activeProject;
-  const fileForRun = currentFile;
-  const durationForRun = engine.getDuration();
-  const resume = opts.resumeFromCheckpoint ?? true;
+  const { project: projectForRun, file: fileForRun, durationSeconds: durationForRun, resumeFromCheckpoint: resume } =
+    params;
   const checkpoint = projectForRun?.separationCheckpoint;
   const modelToUse: AiModelId =
-    resume && checkpoint && checkpoint.completedChunks > 0 && !projectForRun?.hasSeparatedStems
+    resume && checkpoint && checkpoint.totalChunks > 0
       ? checkpoint.modelId
       : settings.aiModel;
+
+  const initialPct =
+    resume && checkpoint && checkpoint.totalChunks > 0 && checkpoint.completedChunks > 0
+      ? Math.min(95, Math.round(8 + (checkpoint.completedChunks / checkpoint.totalChunks) * 88))
+      : 0;
 
   const job: ActiveSeparationJob = {
     projectId: projectForRun?.id ?? null,
     projectName: projectForRun?.name ?? fileForRun.name,
     modelId: modelToUse,
     startedAtMs: performance.now(),
-    percent: 0,
-    message: 'Preparing AI vocal separation…',
-    detail: resume && checkpoint ? `Resuming from ${checkpoint.completedChunks}/${checkpoint.totalChunks} chunks` : '',
+    percent: initialPct,
+    message: resume && checkpoint ? 'Resuming AI vocal separation…' : 'Preparing AI vocal separation…',
+    detail:
+      resume && checkpoint && checkpoint.totalChunks > 0
+        ? `Resuming from ${checkpoint.completedChunks}/${checkpoint.totalChunks} saved chunks`
+        : '',
   };
   activeJob = job;
   startJobElapsedTimer();
   syncActiveJobUI();
+  renderLibrary();
 
   try {
     const ctx = await engine.ensureContext(false);
@@ -1338,6 +1408,37 @@ async function runAiSeparation(opts: { resumeFromCheckpoint?: boolean } = {}): P
       activeJob = null;
     }
     syncActiveJobUI();
+  }
+}
+
+async function runAiSeparation(opts: { resumeFromCheckpoint?: boolean } = {}): Promise<void> {
+  if (!currentFile) return;
+  await startSeparationJob({
+    project: activeProject,
+    file: currentFile,
+    durationSeconds: engine.getDuration(),
+    resumeFromCheckpoint: opts.resumeFromCheckpoint ?? true,
+  });
+}
+
+async function resumeProjectInBackground(project: ProjectRecord): Promise<void> {
+  if (activeJob) {
+    showToast(`"${activeJob.projectName}" is currently separating—please wait for it to finish.`);
+    return;
+  }
+  try {
+    const fresh = (await getProject(project.id)) ?? project;
+    if (!hasResumableCheckpoint(fresh)) return;
+    const origFile = await loadProjectOriginalFile(fresh.id);
+    showToast(`Resuming AI vocal separation for "${fresh.name}"…`);
+    void startSeparationJob({
+      project: fresh,
+      file: origFile,
+      durationSeconds: fresh.duration,
+      resumeFromCheckpoint: true,
+    });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not resume separation');
   }
 }
 
@@ -1470,17 +1571,6 @@ async function openSavedProject(project: ProjectRecord): Promise<void> {
       const ch = loaded.instrumentalBuffer.numberOfChannels;
       trackSubEl.textContent = `${formatTime(dur)} • ${(sr / 1000).toFixed(1)} kHz • ${ch}ch`;
       durationLabel.textContent = formatTime(dur);
-
-      if (!isThisJobActive) {
-        setAiStatus(
-          'AI Ready',
-          'badge-ready',
-          `Saved stems ready (${formatModelLabel(fresh.aiModelId)})`,
-          false
-        );
-        runAiBtn.textContent = 'Re-run AI';
-        restartAiBtn.classList.add('hidden');
-      }
       swapStemsBtn.classList.remove('hidden');
     } else if (loaded.originalBuffer) {
       await engine.loadBuffers({
@@ -1502,37 +1592,49 @@ async function openSavedProject(project: ProjectRecord): Promise<void> {
         detectedKey = detectMusicalKey(loaded.originalBuffer);
         scheduleProjectMetaSave();
       }
-
       swapStemsBtn.classList.add('hidden');
-      const cp = fresh.separationCheckpoint;
-      if (isThisJobActive) {
-        syncActiveJobUI();
-      } else if (cp && cp.totalChunks > 0 && cp.completedChunks > 0) {
-        const pct = Math.min(99, Math.round((cp.completedChunks / cp.totalChunks) * 100));
-        setAiStatus(
-          `Paused ${pct}%`,
-          'badge-warn',
-          `${cp.completedChunks} of ${cp.totalChunks} chunks saved — ready to resume`,
-          {
-            percent: pct,
-            detail: `Saved checkpoint (${formatModelLabel(cp.modelId)})`,
-            metaText: `${pct}%`,
-          }
-        );
-        aiProgressBar.classList.remove('active-shimmer');
-        runAiBtn.textContent = `Resume AI (${pct}%)`;
-        restartAiBtn.classList.remove('hidden');
-
-        if (settings.autoSeparate && !activeJob) {
-          void runAiSeparation({ resumeFromCheckpoint: true });
-        }
-      } else {
-        setAiStatus('Original Only', 'badge-neutral', 'Tap "Strip Vocals (AI)" when ready', false);
-        runAiBtn.textContent = 'Strip Vocals (AI)';
-        restartAiBtn.classList.add('hidden');
-      }
     } else {
       throw new Error('Project contains no playable audio.');
+    }
+
+    // Apply AI status: active job > paused checkpoint (works for both first-time & Re-run AI) > AI Ready > Original Only
+    const cp = fresh.separationCheckpoint;
+    if (isThisJobActive) {
+      syncActiveJobUI();
+    } else if (cp && cp.totalChunks > 0) {
+      const pct = Math.min(99, Math.round((cp.completedChunks / cp.totalChunks) * 100));
+      setAiStatus(
+        `Paused ${pct}%`,
+        'badge-warn',
+        cp.completedChunks > 0
+          ? `${cp.completedChunks} of ${cp.totalChunks} chunks saved — ready to resume`
+          : `Interrupted before chunk 1 (${cp.totalChunks} chunks total) — ready to resume`,
+        {
+          percent: pct,
+          detail: `Saved checkpoint (${formatModelLabel(cp.modelId)})`,
+          metaText: `${pct}%`,
+        }
+      );
+      aiProgressBar.classList.remove('active-shimmer');
+      runAiBtn.textContent = `Resume AI (${pct}%)`;
+      restartAiBtn.classList.remove('hidden');
+
+      if (settings.autoSeparate && !activeJob) {
+        void runAiSeparation({ resumeFromCheckpoint: true });
+      }
+    } else if (loaded.instrumentalBuffer && loaded.vocalsBuffer) {
+      setAiStatus(
+        'AI Ready',
+        'badge-ready',
+        `Saved stems ready (${formatModelLabel(fresh.aiModelId)})`,
+        false
+      );
+      runAiBtn.textContent = 'Re-run AI';
+      restartAiBtn.classList.add('hidden');
+    } else {
+      setAiStatus('Original Only', 'badge-neutral', 'Tap "Strip Vocals (AI)" when ready', false);
+      runAiBtn.textContent = 'Strip Vocals (AI)';
+      restartAiBtn.classList.add('hidden');
     }
 
     const durMin = engine.getDuration() / 60;
@@ -1729,13 +1831,25 @@ clearLoopBtn.addEventListener('click', () => {
   scheduleProjectMetaSave();
 });
 
+// Paused job banner buttons
+pausedJobResumeBtn.addEventListener('click', () => {
+  if (!currentPausedBannerProject) return;
+  void resumeProjectInBackground(currentPausedBannerProject);
+});
+pausedJobDiscardBtn.addEventListener('click', async () => {
+  if (!currentPausedBannerProject) return;
+  const proj = currentPausedBannerProject;
+  await clearSeparationCheckpoint(proj.id);
+  if (activeProject?.id === proj.id) {
+    activeProject = (await getProject(proj.id)) ?? activeProject;
+  }
+  await refreshLibrary();
+  showToast(`Cleared paused progress for "${proj.name}".`);
+});
+
 // AI controls
 runAiBtn.addEventListener('click', () => {
-  const shouldResume = Boolean(
-    activeProject?.separationCheckpoint &&
-      activeProject.separationCheckpoint.completedChunks > 0 &&
-      !activeProject.hasSeparatedStems
-  );
+  const shouldResume = hasResumableCheckpoint(activeProject);
   void runAiSeparation({ resumeFromCheckpoint: shouldResume });
 });
 restartAiBtn.addEventListener('click', () => {
@@ -1961,6 +2075,13 @@ updatePitchUI();
 updateVocalUI();
 showHomeView();
 libraryLoading.classList.remove('hidden');
-void refreshLibrary().finally(() => {
-  libraryLoading.classList.add('hidden');
-});
+void refreshLibrary()
+  .then(() => {
+    const paused = findFirstPausedProject();
+    if (paused && settings.autoSeparate && !activeJob) {
+      void resumeProjectInBackground(paused);
+    }
+  })
+  .finally(() => {
+    libraryLoading.classList.add('hidden');
+  });

@@ -643,6 +643,71 @@ export async function loadSeparationCheckpoint(projectId: string): Promise<{
   return { meta, chunks };
 }
 
+export async function loadProjectOriginalFile(projectId: string): Promise<File> {
+  const db = await openDb();
+  const tx = db.transaction(STORE_BLOBS, 'readonly');
+  const origRec = (await reqToPromise(
+    tx.objectStore(STORE_BLOBS).get(originalBlobKey(projectId))
+  )) as OriginalBlobRecord | undefined;
+
+  if (!origRec) {
+    throw new Error('Saved audio file is missing from device storage.');
+  }
+
+  return new File([origRec.blob], origRec.fileName, {
+    type: origRec.mimeType || origRec.blob.type || 'audio/mpeg',
+  });
+}
+
+export async function initSeparationCheckpoint(params: {
+  projectId: string;
+  modelId: AiModelId;
+  totalChunks: number;
+  chunkSize: number;
+  stepSize: number;
+  paddedLength: number;
+  originalSamples: number;
+  trim: number;
+}): Promise<void> {
+  void requestPersistentStorage();
+  const now = Date.now();
+  const metaRec: SeparationCheckpointMeta = {
+    key: checkpointMetaKey(params.projectId),
+    projectId: params.projectId,
+    kind: 'meta',
+    modelId: params.modelId,
+    totalChunks: params.totalChunks,
+    completedChunks: 0,
+    chunkSize: params.chunkSize,
+    stepSize: params.stepSize,
+    paddedLength: params.paddedLength,
+    originalSamples: params.originalSamples,
+    trim: params.trim,
+    updatedAt: now,
+  };
+
+  const db = await openDb();
+  const tx = db.transaction([STORE_CHECKPOINTS, STORE_PROJECTS], 'readwrite');
+  const cpStore = tx.objectStore(STORE_CHECKPOINTS);
+  const projectStore = tx.objectStore(STORE_PROJECTS);
+
+  cpStore.put(metaRec);
+  const proj = (await reqToPromise(projectStore.get(params.projectId))) as ProjectRecord | undefined;
+  if (proj) {
+    projectStore.put({
+      ...proj,
+      separationCheckpoint: {
+        modelId: params.modelId,
+        completedChunks: 0,
+        totalChunks: params.totalChunks,
+      },
+      updatedAt: now,
+    });
+  }
+
+  await txDone(tx);
+}
+
 export async function saveSeparationCheckpointChunk(params: {
   projectId: string;
   modelId: AiModelId;
