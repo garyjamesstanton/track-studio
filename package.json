@@ -1,0 +1,22 @@
+{
+  "name": "track-studio",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "100% local browser-based AI vocal remover and live pitch shifter for PC and mobile.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@breezystack/lamejs": "^1.2.7",
+    "onnxruntime-web": "^1.29.0",
+    "signalsmith-stretch": "^1.3.2",
+    "web-audio-separation": "latest"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vite": "^6.0.0"
+  }
+}

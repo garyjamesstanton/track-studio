@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="theme-color" content="#0f172a" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>Track Studio — Vocal Remover &amp; Pitch Shifter</title>
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="top-bar">
+        <div class="brand">
+          <img src="/icon.svg" alt="" class="brand-icon" width="32" height="32" />
+          <div>
+            <h1>Track Studio</h1>
+            <p class="subtitle">100% Local Vocal Remover &amp; Pitch Shifter</p>
+          </div>
+        </div>
+        <button id="openSettingsBtn" class="icon-btn" type="button" aria-label="Open Settings" title="Settings">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span>Settings</span>
+        </button>
+      </header>
+
+      <main class="main-content">
+        <!-- File Picker / Drop Zone -->
+        <section id="dropZone" class="card drop-zone" aria-label="Load music track">
+          <input id="fileInput" type="file" accept="audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac" hidden />
+          <div class="drop-zone-inner">
+            <button id="chooseFileBtn" class="btn btn-primary btn-large" type="button">
+              Choose a Song
+            </button>
+            <p class="drop-hint">or drag &amp; drop an MP3, WAV, M4A, or FLAC file here</p>
+            <p class="privacy-note">Runs completely on your device — your music is never uploaded.</p>
+          </div>
+        </section>
+
+        <!-- Track Info & AI Status -->
+        <section id="trackBanner" class="card track-banner hidden">
+          <div class="track-header">
+            <div class="track-meta">
+              <div id="trackName" class="track-name">No track loaded</div>
+              <div id="trackSub" class="track-sub">Ready</div>
+            </div>
+            <div class="track-actions">
+              <button id="changeTrackBtn" class="btn btn-ghost btn-sm" type="button">Load Another</button>
+            </div>
+          </div>
+
+          <div id="memoryWarning" class="notice notice-warn hidden">
+            Long track detected (&gt;7 min). AI vocal removal may take a bit longer or use extra memory on mobile phones.
+          </div>
+
+          <div id="aiStatusRow" class="ai-status-row">
+            <div class="ai-status-text">
+              <span id="aiBadge" class="badge badge-neutral">Not separated</span>
+              <span id="aiMessage" class="ai-message"></span>
+            </div>
+            <div class="ai-buttons">
+              <button id="runAiBtn" class="btn btn-secondary btn-sm" type="button">Strip Vocals (AI)</button>
+              <button id="swapStemsBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Swap vocal and backing stems if reversed">
+                Swap Stems
+              </button>
+            </div>
+          </div>
+
+          <div id="aiProgressWrap" class="progress-wrap hidden">
+            <div class="progress-track">
+              <div id="aiProgressBar" class="progress-bar"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Player Controls -->
+        <section id="playerCard" class="card player-card hidden">
+          <div class="waveform-wrap">
+            <canvas id="waveformCanvas" height="96" aria-label="Audio waveform scrubber"></canvas>
+            <div class="time-row">
+              <span id="currentTimeLabel">0:00</span>
+              <span id="durationLabel">0:00</span>
+            </div>
+          </div>
+
+          <div class="transport-row">
+            <button id="skipBackBtn" class="btn btn-ghost transport-side" type="button" aria-label="Back 5 seconds">
+              −5s
+            </button>
+            <button id="playPauseBtn" class="btn btn-primary play-btn" type="button" aria-label="Play or pause">
+              Play
+            </button>
+            <button id="skipFwdBtn" class="btn btn-ghost transport-side" type="button" aria-label="Forward 5 seconds">
+              +5s
+            </button>
+          </div>
+
+          <div id="loopRow" class="loop-row">
+            <button id="setLoopABtn" class="btn btn-ghost btn-sm" type="button">Set A</button>
+            <button id="setLoopBBtn" class="btn btn-ghost btn-sm" type="button">Set B</button>
+            <button id="clearLoopBtn" class="btn btn-ghost btn-sm" type="button" disabled>Clear Loop</button>
+            <span id="loopStatus" class="loop-status"></span>
+          </div>
+        </section>
+
+        <!-- Vocal Level Card -->
+        <section id="vocalCard" class="card control-card hidden">
+          <div class="card-title-row">
+            <h2>Vocal Level</h2>
+            <span id="vocalPercentLabel" class="big-value">100%</span>
+          </div>
+
+          <p id="vocalNotReadyHint" class="helper-text">
+            Run <strong>Strip Vocals (AI)</strong> above to fade vocals out while keeping the backing instruments clean.
+          </p>
+
+          <input
+            id="vocalSlider"
+            class="big-slider"
+            type="range"
+            min="0"
+            max="100"
+            step="1"
+            value="100"
+            disabled
+            aria-label="Vocal level percentage"
+          />
+
+          <div class="preset-row">
+            <button id="presetNoVocals" class="btn btn-secondary preset-btn" type="button" disabled>
+              No Vocals (0%)
+            </button>
+            <button id="presetGuide" class="btn btn-secondary preset-btn" type="button" disabled>
+              Guide (15%)
+            </button>
+            <button id="presetOriginal" class="btn btn-secondary preset-btn" type="button" disabled>
+              Original (100%)
+            </button>
+          </div>
+        </section>
+
+        <!-- Pitch & Key Card -->
+        <section id="pitchCard" class="card control-card hidden">
+          <div class="card-title-row">
+            <h2>Pitch &amp; Key</h2>
+            <button id="resetPitchBtn" class="btn btn-ghost btn-sm" type="button">Reset Pitch</button>
+          </div>
+
+          <!-- Song Key Display (toggleable in Settings) -->
+          <div id="keyDisplayRow" class="key-display-row">
+            <div class="key-box">
+              <span class="key-caption">Original Key</span>
+              <span id="originalKeyValue" class="key-value">Detecting…</span>
+            </div>
+            <div class="key-arrow" aria-hidden="true">→</div>
+            <div class="key-box key-box-active">
+              <span class="key-caption">Playing Key</span>
+              <span id="transposedKeyValue" class="key-value">—</span>
+            </div>
+          </div>
+
+          <!-- Semitone Stepper -->
+          <div class="pitch-stepper">
+            <button id="pitchDownBtn" class="btn btn-secondary pitch-step-btn" type="button" aria-label="Lower pitch by 1 semitone">
+              −1
+            </button>
+            <div class="pitch-readout">
+              <div id="semitoneValue" class="semitone-value">0 st</div>
+              <div id="semitoneHint" class="semitone-hint">Original pitch</div>
+            </div>
+            <button id="pitchUpBtn" class="btn btn-secondary pitch-step-btn" type="button" aria-label="Raise pitch by 1 semitone">
+              +1
+            </button>
+          </div>
+
+          <!-- Fine-Tune Cents (toggleable in Settings) -->
+          <div id="fineTuneRow" class="fine-tune-row hidden">
+            <div class="fine-tune-header">
+              <label for="centsSlider">Fine-Tune (Cents)</label>
+              <span id="centsValue">0¢</span>
+            </div>
+            <input
+              id="centsSlider"
+              class="big-slider"
+              type="range"
+              min="-50"
+              max="50"
+              step="1"
+              value="0"
+              aria-label="Fine tune pitch in cents"
+            />
+          </div>
+
+          <!-- Live Pitch Meter (toggleable in Settings) -->
+          <div id="livePitchRow" class="live-pitch-box">
+            <div class="live-pitch-top">
+              <div>
+                <span class="key-caption">Live Pitch (<span id="livePitchSourceLabel">Vocal Melody</span>)</span>
+                <div class="live-note-line">
+                  <span id="liveNoteValue" class="live-note">--</span>
+                  <span id="liveHzValue" class="live-hz">— Hz</span>
+                </div>
+              </div>
+              <div id="liveCentsLabel" class="live-cents">—</div>
+            </div>
+            <div class="tuner-bar" aria-hidden="true">
+              <div class="tuner-center"></div>
+              <div id="tunerNeedle" class="tuner-needle"></div>
+            </div>
+            <div class="tuner-scale">
+              <span>−50¢</span>
+              <span>In Tune</span>
+              <span>+50¢</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Save / Export Card -->
+        <section id="exportCard" class="card export-card hidden">
+          <div class="export-info">
+            <h2>Save Final Track</h2>
+            <p id="exportSummary" class="helper-text">
+              Exports with your current vocal level and pitch shift.
+            </p>
+          </div>
+          <button id="saveTrackBtn" class="btn btn-success btn-large" type="button">
+            Save Track (<span id="exportFormatBadge">WAV</span>)
+          </button>
+          <div id="exportProgressText" class="helper-text hidden"></div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Settings Modal -->
+    <div id="settingsOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <div class="modal-sheet">
+        <div class="modal-header">
+          <h2 id="settingsTitle">Settings</h2>
+          <button id="closeSettingsBtn" class="icon-btn" type="button" aria-label="Close Settings">✕</button>
+        </div>
+
+        <div class="modal-body">
+          <div class="settings-group">
+            <h3>Pitch &amp; Display</h3>
+
+            <label class="toggle-row">
+              <span>
+                <strong>Show Song Key</strong>
+                <small>Detect and display original → transposed musical key</small>
+              </span>
+              <input id="settingShowKey" type="checkbox" />
+            </label>
+
+            <label class="toggle-row">
+              <span>
+                <strong>Show Live Pitch Meter</strong>
+                <small>Show real-time note, Hz, and tuning needle during playback</small>
+              </span>
+              <input id="settingShowLivePitch" type="checkbox" />
+            </label>
+
+            <label class="select-row">
+              <span>
+                <strong>Live Pitch Source</strong>
+                <small>Vocal Melody stays accurate even when vocals are muted</small>
+              </span>
+              <select id="settingLivePitchSource">
+                <option value="vocals">Vocal Melody (Recommended)</option>
+                <option value="mix">Full Mix</option>
+              </select>
+            </label>
+
+            <label class="toggle-row">
+              <span>
+                <strong>Show Fine-Tune (Cents)</strong>
+                <small>Reveal ±50¢ slider for songs tuned slightly sharp/flat</small>
+              </span>
+              <input id="settingShowFineTune" type="checkbox" />
+            </label>
+
+            <label class="toggle-row">
+              <span>
+                <strong>Show A/B Loop Controls</strong>
+                <small>Loop a specific section while practicing</small>
+              </span>
+              <input id="settingShowLoop" type="checkbox" />
+            </label>
+          </div>
+
+          <div class="settings-group">
+            <h3>AI Vocal Removal &amp; Audio</h3>
+
+            <label class="select-row">
+              <span>
+                <strong>AI Separation Model</strong>
+                <small>Downloaded once and cached locally on this device</small>
+              </span>
+              <select id="settingAiModel">
+                <option value="UVR_MDXNET_KARA_2">Karaoke — Keep Backing Harmonies (~30 MB, Faster)</option>
+                <option value="UVR-MDX-NET-Voc_FT">Strip All Vocals — Lead + Backing (~67 MB)</option>
+                <option value="Kim_Vocal_2">Strip All Vocals Alt — Kim Vocal 2 (~67 MB)</option>
+              </select>
+            </label>
+
+            <label class="toggle-row">
+              <span>
+                <strong>Auto-Run AI on Song Load</strong>
+                <small>Start vocal separation automatically when picking a file</small>
+              </span>
+              <input id="settingAutoSeparate" type="checkbox" />
+            </label>
+
+            <label class="toggle-row">
+              <span>
+                <strong>Formant Compensation</strong>
+                <small>Keeps voices and instruments sounding natural when shifting pitch</small>
+              </span>
+              <input id="settingFormantComp" type="checkbox" />
+            </label>
+          </div>
+
+          <div class="settings-group">
+            <h3>Export</h3>
+
+            <label class="select-row">
+              <span>
+                <strong>Saved File Format</strong>
+                <small>WAV is fastest &amp; lossless; MP3 is smaller for sharing on phones</small>
+              </span>
+              <select id="settingExportFormat">
+                <option value="wav">WAV (Lossless, Instant)</option>
+                <option value="mp3">MP3 (192 kbps, Smaller)</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="settings-group">
+            <h3>Device &amp; Cached AI Models</h3>
+            <div id="hardwareStatus" class="status-pill">Checking device capabilities…</div>
+            <div id="cacheStatus" class="cache-status">Checking cached models…</div>
+            <div class="settings-footer-actions">
+              <button id="clearCacheBtn" class="btn btn-ghost btn-sm" type="button">Clear Model Cache</button>
+              <button id="resetSettingsBtn" class="btn btn-ghost btn-sm" type="button">Reset Defaults</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
