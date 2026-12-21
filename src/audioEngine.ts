@@ -11,10 +11,19 @@ export interface PlaybackSnapshot {
   livePitch: PitchReading | null;
 }
 
+const LIVE_STRETCH_CONFIG = {
+  blockMs: 100,
+  intervalMs: 25,
+  splitComputation: true,
+} as const;
+
 export class TrackAudioEngine {
   private ctx: AudioContext | null = null;
-  private stretchNode: SignalsmithStretchNode | null = null;
-  private mixBus: GainNode | null = null;
+  private instStretchNode: SignalsmithStretchNode | null = null;
+  private vocalStretchNode: SignalsmithStretchNode | null = null;
+  private dryMixBus: GainNode | null = null;
+  private dryOutGain: GainNode | null = null;
+  private wetOutGain: GainNode | null = null;
   private instGain: GainNode | null = null;
   private vocalGain: GainNode | null = null;
   private masterGain: GainNode | null = null;
@@ -56,8 +65,10 @@ export class TrackAudioEngine {
       }
     }
 
-    if (!this.stretchNode) {
-      this.mixBus = this.ctx.createGain();
+    if (!this.instStretchNode || !this.vocalStretchNode) {
+      this.dryMixBus = this.ctx.createGain();
+      this.dryOutGain = this.ctx.createGain();
+      this.wetOutGain = this.ctx.createGain();
       this.instGain = this.ctx.createGain();
       this.vocalGain = this.ctx.createGain();
       this.masterGain = this.ctx.createGain();
@@ -68,29 +79,90 @@ export class TrackAudioEngine {
       this.mixAnalyser = this.ctx.createAnalyser();
       this.mixAnalyser.fftSize = 2048;
 
-      // Initialize Signalsmith Stretch in live-input stereo mode
-      this.stretchNode = await SignalsmithStretch(this.ctx, {
+      // Two latency-matched Signalsmith Stretch nodes so backing instruments NEVER suffer
+      // vocal formant warping while separated vocals preserve natural voice timbre.
+      const nodeOpts = {
         numberOfInputs: 1,
         numberOfOutputs: 1,
         outputChannelCount: [2],
-      });
+      };
+      const [instNode, vocalNode] = await Promise.all([
+        SignalsmithStretch(this.ctx, nodeOpts),
+        SignalsmithStretch(this.ctx, nodeOpts),
+      ]);
+      await Promise.all([
+        instNode.configure(LIVE_STRETCH_CONFIG),
+        vocalNode.configure(LIVE_STRETCH_CONFIG),
+      ]);
+      this.instStretchNode = instNode;
+      this.vocalStretchNode = vocalNode;
 
-      this.instGain.connect(this.mixBus);
-      this.vocalGain.connect(this.mixBus);
-      this.mixBus.connect(this.mixAnalyser);
-      this.mixBus.connect(this.stretchNode);
-      this.stretchNode.connect(this.masterGain);
+      // Dry bypass path (100% bit-transparent at 0 st / 0 cents) + mix analyser tap
+      this.instGain.connect(this.dryMixBus);
+      this.vocalGain.connect(this.dryMixBus);
+      this.dryMixBus.connect(this.mixAnalyser);
+      this.dryMixBus.connect(this.dryOutGain);
+      this.dryOutGain.connect(this.masterGain);
+
+      // Wet split-stem pitch-shifted path (identical latency on both stems)
+      this.instGain.connect(this.instStretchNode);
+      this.vocalGain.connect(this.vocalStretchNode);
+      this.instStretchNode.connect(this.wetOutGain);
+      this.vocalStretchNode.connect(this.wetOutGain);
+      this.wetOutGain.connect(this.masterGain);
+
       this.masterGain.connect(this.ctx.destination);
 
-      this.stretchNode.schedule({
-        output: this.ctx.currentTime,
-        active: true,
-        semitones: this.getTotalSemitones(),
-        formantCompensation: this.formantCompensation,
-      });
+      this.syncPitchRouting(true);
     }
 
     return this.ctx;
+  }
+
+  private isPitchShifted(): boolean {
+    return Math.abs(this.getTotalSemitones()) >= 0.001;
+  }
+
+  private syncPitchRouting(immediate = false): void {
+    if (!this.ctx || !this.instStretchNode || !this.vocalStretchNode || !this.dryOutGain || !this.wetOutGain) {
+      return;
+    }
+
+    const now = this.ctx.currentTime;
+    const totalSt = this.getTotalSemitones();
+    const shifted = this.isPitchShifted();
+    const instActive = this.isPlaying && shifted;
+    const vocalsNeedStretch = instActive && this.vocalsBuffer !== null && this.vocalLevel > 0.001;
+
+    if (immediate) {
+      this.dryOutGain.gain.setValueAtTime(shifted ? 0 : 1, now);
+      this.wetOutGain.gain.setValueAtTime(shifted ? 1 : 0, now);
+    } else {
+      this.dryOutGain.gain.setTargetAtTime(shifted ? 0 : 1, now, 0.015);
+      this.wetOutGain.gain.setTargetAtTime(shifted ? 1 : 0, now, 0.015);
+    }
+
+    const scheduleAt = immediate ? now : now + 0.015;
+
+    // Backing track ALWAYS uses formantCompensation: false to keep drums, guitars, keys, and bass clean
+    void this.instStretchNode.schedule({
+      output: scheduleAt,
+      active: instActive,
+      semitones: totalSt,
+      tonalityHz: 8000,
+      formantSemitones: 0,
+      formantCompensation: false,
+    });
+
+    // Separated vocals use Vocal Formant Preservation and sleep (active: false) at 0% vocal level
+    void this.vocalStretchNode.schedule({
+      output: scheduleAt,
+      active: vocalsNeedStretch,
+      semitones: totalSt,
+      tonalityHz: 8000,
+      formantSemitones: 0,
+      formantCompensation: this.formantCompensation,
+    });
   }
 
   public setTickListener(cb: (snap: PlaybackSnapshot) => void): void {
@@ -112,6 +184,7 @@ export class TrackAudioEngine {
     this.originalBuffer = decoded;
     this.instrumentalBuffer = decoded;
     this.vocalsBuffer = null;
+    this.syncPitchRouting(true);
     this.emitSnapshot(null);
     return decoded;
   }
@@ -129,6 +202,7 @@ export class TrackAudioEngine {
     this.originalBuffer = params.original;
     this.instrumentalBuffer = params.instrumental;
     this.vocalsBuffer = params.vocals;
+    this.syncPitchRouting(true);
     this.emitSnapshot(null);
   }
 
@@ -143,6 +217,7 @@ export class TrackAudioEngine {
     this.instrumentalBuffer = instrumental;
     this.vocalsBuffer = vocals;
     this.pausedOffset = Math.min(pos, this.getDuration());
+    this.syncPitchRouting(true);
 
     if (wasPlaying) {
       void this.play();
@@ -190,9 +265,14 @@ export class TrackAudioEngine {
   }
 
   public setVocalLevel(level01: number): void {
+    const prevWasActive = this.vocalLevel > 0.001;
     this.vocalLevel = Math.max(0, Math.min(1, level01));
+    const nowActive = this.vocalLevel > 0.001;
     if (this.ctx && this.vocalGain) {
       this.vocalGain.gain.setTargetAtTime(this.vocalLevel, this.ctx.currentTime, 0.015);
+    }
+    if (prevWasActive !== nowActive) {
+      this.syncPitchRouting(false);
     }
   }
 
@@ -200,15 +280,7 @@ export class TrackAudioEngine {
     this.semitones = Math.max(-12, Math.min(12, Math.round(semitones)));
     this.cents = Math.max(-50, Math.min(50, Math.round(cents)));
     this.formantCompensation = formantCompensation;
-
-    if (this.ctx && this.stretchNode) {
-      this.stretchNode.schedule({
-        output: this.ctx.currentTime + 0.02,
-        active: true,
-        semitones: this.getTotalSemitones(),
-        formantCompensation: this.formantCompensation,
-      });
-    }
+    this.syncPitchRouting(false);
   }
 
   public setLivePitchSource(source: LivePitchSource): void {
@@ -280,13 +352,6 @@ export class TrackAudioEngine {
       this.vocalGain!.gain.setValueAtTime(this.vocalLevel, ctx.currentTime);
     }
 
-    this.stretchNode!.schedule({
-      output: ctx.currentTime,
-      active: true,
-      semitones: this.getTotalSemitones(),
-      formantCompensation: this.formantCompensation,
-    });
-
     const startWhen = ctx.currentTime + 0.02;
     instSrc.start(startWhen, this.pausedOffset);
     vocSrc?.start(startWhen, this.pausedOffset);
@@ -295,6 +360,7 @@ export class TrackAudioEngine {
     this.vocalSource = vocSrc;
     this.startCtxTime = startWhen;
     this.isPlaying = true;
+    this.syncPitchRouting(true);
 
     instSrc.onended = () => {
       // Only handle natural end-of-track (not manual stop/seek)
@@ -304,6 +370,7 @@ export class TrackAudioEngine {
         } else {
           this.isPlaying = false;
           this.pausedOffset = 0;
+          this.syncPitchRouting(true);
           this.stopRaf();
           this.emitSnapshot(null);
         }
@@ -318,6 +385,7 @@ export class TrackAudioEngine {
     this.pausedOffset = this.getCurrentTime();
     this.stopSourcesOnly();
     this.isPlaying = false;
+    this.syncPitchRouting(true);
     this.stopRaf();
     this.emitSnapshot(null);
   }
@@ -326,6 +394,7 @@ export class TrackAudioEngine {
     this.stopSourcesOnly();
     this.isPlaying = false;
     this.pausedOffset = 0;
+    this.syncPitchRouting(true);
     this.stopRaf();
     this.emitSnapshot(null);
   }

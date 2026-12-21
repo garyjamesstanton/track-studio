@@ -66,19 +66,58 @@ function mixStemsToStereo(
   return { left, right, sampleRate };
 }
 
+async function pitchShiftBufferOffline(
+  buffer: AudioBuffer,
+  totalSemitones: number,
+  formantCompensation: boolean
+): Promise<AudioBuffer> {
+  const length = buffer.length;
+  const sampleRate = buffer.sampleRate;
+  const left = new Float32Array(length);
+  const right = new Float32Array(length);
+  left.set(buffer.getChannelData(0));
+  right.set(buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : buffer.getChannelData(0));
+
+  const offlineCtx = new OfflineAudioContext(2, length, sampleRate);
+  const stretch = await SignalsmithStretch(offlineCtx, {
+    numberOfInputs: 0,
+    numberOfOutputs: 1,
+    outputChannelCount: [2],
+  });
+  await stretch.configure({
+    blockMs: 100,
+    intervalMs: 25,
+    splitComputation: false,
+  });
+
+  await stretch.addBuffers([left, right]);
+  stretch.connect(offlineCtx.destination);
+  await stretch.schedule({
+    output: 0,
+    active: true,
+    input: 0,
+    rate: 1,
+    semitones: totalSemitones,
+    tonalityHz: 8000,
+    formantSemitones: 0,
+    formantCompensation,
+  });
+
+  return offlineCtx.startRendering();
+}
+
 /**
  * Renders the final mixed & pitch-shifted track offline into an AudioBuffer.
  */
 async function renderProcessedBuffer(opts: ExportOptions): Promise<AudioBuffer> {
-  opts.onStatus?.('Mixing stems…');
-  const { left, right, sampleRate } = mixStemsToStereo(
-    opts.instrumental,
-    opts.vocals,
-    opts.vocalLevel
-  );
-
-  // Fast path: no pitch shift needed
+  // Fast path: no pitch shift needed (100% untouched audio)
   if (Math.abs(opts.totalSemitones) < 0.001) {
+    opts.onStatus?.('Mixing stems…');
+    const { left, right, sampleRate } = mixStemsToStereo(
+      opts.instrumental,
+      opts.vocals,
+      opts.vocalLevel
+    );
     const out = new AudioBuffer({
       length: left.length,
       numberOfChannels: 2,
@@ -89,26 +128,30 @@ async function renderProcessedBuffer(opts: ExportOptions): Promise<AudioBuffer> 
     return out;
   }
 
-  opts.onStatus?.('Applying high-quality pitch shift offline…');
-  const offlineCtx = new OfflineAudioContext(2, left.length, sampleRate);
-  const stretch = await SignalsmithStretch(offlineCtx, {
-    numberOfInputs: 0,
-    numberOfOutputs: 1,
-    outputChannelCount: [2],
-  });
+  // Pitch-shift backing track with formantCompensation=false so instruments stay clean & natural
+  opts.onStatus?.('Pitch-shifting backing track offline…');
+  const shiftedInst = await pitchShiftBufferOffline(opts.instrumental, opts.totalSemitones, false);
 
-  await stretch.addBuffers([left, right]);
-  stretch.connect(offlineCtx.destination);
-  stretch.schedule({
-    output: 0,
-    active: true,
-    input: 0,
-    rate: 1,
-    semitones: opts.totalSemitones,
-    formantCompensation: opts.formantCompensation,
-  });
+  let shiftedVocals: AudioBuffer | null = null;
+  if (opts.vocals && opts.vocalLevel > 0.001) {
+    opts.onStatus?.('Pitch-shifting vocal stem offline…');
+    shiftedVocals = await pitchShiftBufferOffline(
+      opts.vocals,
+      opts.totalSemitones,
+      opts.formantCompensation
+    );
+  }
 
-  return offlineCtx.startRendering();
+  opts.onStatus?.('Mixing final stems…');
+  const { left, right, sampleRate } = mixStemsToStereo(shiftedInst, shiftedVocals, opts.vocalLevel);
+  const out = new AudioBuffer({
+    length: left.length,
+    numberOfChannels: 2,
+    sampleRate,
+  });
+  out.copyToChannel(left, 0);
+  out.copyToChannel(right, 1);
+  return out;
 }
 
 function floatToInt16(sample: number): number {
